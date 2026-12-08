@@ -36,11 +36,12 @@ class ExtendErrorTests(unittest.TestCase):
             'source_task_id': '123', 'prompt': 'synthetic', 'duration': 5,
         }, headers={'Origin': 'http://localhost:5173'})
 
-    def safe_response(self, response, status):
+    def safe_response(self, response, status, code):
         self.assertEqual(response.status_code, status, response.text)
         self.assertEqual(response.headers.get('access-control-allow-origin'), 'http://localhost:5173')
         self.assertEqual(response.headers.get('access-control-allow-credentials'), 'true')
-        self.assertIsInstance(response.json()['detail'], str)
+        self.assertEqual(set(response.json()['detail']), {'code', 'message'})
+        self.assertEqual(response.json()['detail']['code'], code)
         self.assertNotIn(PRIVATE, response.text)
         self.assertNotIn('https://', response.text)
         self.reserve.assert_called_once()
@@ -58,7 +59,7 @@ class ExtendErrorTests(unittest.TestCase):
         self.create.side_effect = self.provider_error(status)
         with self.assertLogs(routes.logger, level='WARNING') as logs:
             response = self.request()
-        self.safe_response(response, 502)
+        self.safe_response(response, 502, "video_creation_rejected")
         self.release.assert_called_once_with('new-generation')
         self.attach.assert_not_called()
         self.assertEqual(self.state['status'], 'released')
@@ -70,12 +71,12 @@ class ExtendErrorTests(unittest.TestCase):
         self.create.side_effect = error
         with self.assertLogs(routes.logger, level='WARNING') as logs:
             response = self.request()
-        self.safe_response(response, 502)
+        self.safe_response(response, 502, "video_creation_unconfirmed")
         self.release.assert_not_called()
         self.attach.assert_not_called()
         self.assertEqual(self.state['status'], 'reserved')
         self.assertEqual(self.state['reserved'], 1.2)
-        self.assertIn('Não inicie outra extensão', response.json()['detail'])
+        self.assertIn('Não inicie outra geração', response.json()['detail']['message'])
         self.assertNotIn(PRIVATE, '\n'.join(logs.output))
 
     def test_400_releases_once_and_returns_controlled_response_with_cors(self): self.rejection(400)
@@ -93,8 +94,8 @@ class ExtendErrorTests(unittest.TestCase):
         self.release.side_effect = RuntimeError(PRIVATE)
         with self.assertLogs(routes.logger, level='WARNING') as logs:
             response = self.request()
-        self.safe_response(response, 503)
-        self.assertIn('não foi possível confirmar a liberação', response.json()['detail'])
+        self.safe_response(response, 503, "video_release_unconfirmed")
+        self.assertIn('Não foi possível confirmar a liberação', response.json()['detail']['message'])
         self.assertIn('release_unconfirmed', '\n'.join(logs.output))
         self.assertNotIn(PRIVATE, '\n'.join(logs.output))
         self.release.assert_called_once()
@@ -109,19 +110,19 @@ class ExtendErrorTests(unittest.TestCase):
             raise RuntimeError(PRIVATE)
         self.release.side_effect = release
         response = self.request()
-        self.safe_response(response, 503)
-        self.assertIn('não foi possível confirmar a liberação', response.json()['detail'])
+        self.safe_response(response, 503, "video_release_unconfirmed")
+        self.assertIn('Não foi possível confirmar a liberação', response.json()['detail']['message'])
         self.release.assert_called_once()
         self.assertEqual(self.state['status'], 'released')
 
     def test_binding_failure_does_not_release_or_resubmit(self):
         self.attach.side_effect = RuntimeError(PRIVATE)
         response = self.request()
-        self.safe_response(response, 503)
+        self.safe_response(response, 503, "video_task_link_unconfirmed")
         self.attach.assert_called_once_with('new-generation', 'extended-task')
         self.release.assert_not_called()
         self.assertEqual(self.state['status'], 'reserved')
-        self.assertIn('A tarefa ou reserva pode existir', response.json()['detail'])
+        self.assertIn('não foi possível confirmar seu vínculo', response.json()['detail']['message'])
 
     def test_reservation_storage_failure_never_sends_a_provider_request(self):
         self.reserve.side_effect = RuntimeError(PRIVATE)

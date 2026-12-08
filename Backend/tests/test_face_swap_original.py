@@ -47,7 +47,7 @@ class OriginalMaterialTests(unittest.TestCase):
     def test_owner_original_passes_only_version_bound_signed_url(self):
         response = self.post()
         self.assertEqual(response.status_code, 200)
-        self.assertEqual(response.json(), self.material)
+        self.assertEqual(response.json(), {"materialId": self.material["materialId"]})
         self.bucket.blob.assert_called_once_with(self.path)
         self.blob.reload.assert_called_once()
         self.blob.generate_signed_url.assert_called_once_with(version='v4', expiration=timedelta(hours=1), method='GET', generation='123')

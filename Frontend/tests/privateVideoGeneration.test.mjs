@@ -14,7 +14,7 @@ const sharedErrorModule = {exports:{}};
 vm.runInNewContext(ts.transpileModule(readFileSync(new URL('../src/utils/generationErrors.ts',import.meta.url),'utf8'), {
     compilerOptions:{module:ts.ModuleKind.CommonJS,target:ts.ScriptTarget.ES2023},
 }).outputText,{module:sharedErrorModule,exports:sharedErrorModule.exports,Error,TypeError,
-    require:()=>({isAxiosError:error=>Boolean(error?.response)})});
+    require:()=>({isAxiosError:error=>Boolean(error?.response || error?.isAxiosError)})});
 const sharedMessage = sharedErrorModule.exports.getGenerationErrorMessage;
 
 let pollingFunction;
@@ -36,13 +36,16 @@ function prepare(overrides = {}) {
     const calls = [], errors = [], results = [];
     const user = { uid: 'owner' };
     const scope = {
-        ...r2vErrors, user, auth: { currentUser: user }, pageMounted: { current: true },
+        ...r2vErrors, Error, TypeError, user, auth: { currentUser: user }, pageMounted: { current: true },
         generationInFlight: { current: false }, registrationInFlight: { current: false },
         activeVideo: null, isUploading: false, activeMode: 'image-to-video', imageUrl: 'input-reference',
         prompt: 'prompt', duration: 5, currentSourceVideo: { id: 'source-document', taskId: 'source-task' }, db: {},
         setError: x => errors.push(x), setGeneratedVideo: x => { results.push(x); scope.activeVideo = x; },
         setIsGenerating() {}, setIsRegistering() {}, setGenerationStatus() {},
         getGenerationErrorMessage: sharedMessage,
+        getVideoCreationErrorMessage: sharedErrorModule.exports.getVideoCreationErrorMessage,
+        getVideoTaskFailureMessage: sharedErrorModule.exports.getVideoTaskFailureMessage,
+        getVideoTaskQueryErrorMessage: sharedErrorModule.exports.getVideoTaskQueryErrorMessage,
         createImageToVideo: async (...args) => { calls.push(['image', ...args]); return { taskId: 'new-task' }; },
         createReferenceToVideo: async (...args) => { calls.push(['reference', ...args]); return { taskId: 'new-task' }; },
         createTextToVideo: async (...args) => { calls.push(['text', ...args]); return { taskId: 'new-task' }; },
@@ -160,28 +163,37 @@ test('retired R2V state cannot start creation, polling, upload or registration',
         assert.deepEqual(state.calls,[]);assert.deepEqual(state.gets,[]);assert.deepEqual(state.loading,[]);
     }
 });
-for(const mode of ['image-to-video','video-extend','text-to-video']) test(`${mode} retains existing FAILED and financial error presentation`,async()=>{
-    for(const failure of ['failed','financial']) {
+for(const mode of ['image-to-video','video-extend','text-to-video']) test(`${mode} handles normalized and legacy failures without resubmitting`,async()=>{
+    for(const failure of ['failed','legacy-known','legacy-unknown','financial']) {
         const state=failureState(mode,()=>{
             if(failure==='financial')throw {response:{status:503,data:{detail:{code:'financial_finalization_unconfirmed'}}}};
-            return {taskStatus:'FAILED',errorMsg:'internal server error'};
+            if(failure==='failed')return {taskId:'new-task',taskStatus:'FAILED',
+                error:{code:'video_generation_failed',message:'private-diagnostic'}};
+            return {taskStatus:'FAILED',errorMsg:failure==='legacy-known'
+                ? 'A geração do vídeo falhou.' : 'internal server error'};
         });
         await state.scope.run();
-        assert.equal(state.errors.at(-1),failure==='financial'
-            ? 'O serviço de geração está temporariamente indisponível. Tente novamente em alguns instantes.'
-            : 'Não foi possível gerar o vídeo. Tente novamente.');
+        const expected = {
+            financial:'Não foi possível confirmar a finalização financeira da geração de vídeo. Não inicie outra geração para substituir esta tentativa.',
+            failed:'A geração do vídeo falhou.',
+            'legacy-known':'A geração do vídeo falhou.',
+            'legacy-unknown':'Não foi possível gerar o vídeo. Tente novamente.',
+        };
+        assert.equal(state.errors.at(-1),expected[failure]);
         assert.deepEqual(state.loading,[true,false]);assert.equal(state.gets.length,1);
+        assert.equal(state.calls.length,1);
         assert.ok(!state.calls.some(call=>['upload','register'].includes(call[0])));
     }
 });
-test('authorized I2V RUNNING continues existing polling and SUCCEEDED saves once',async()=>{
+test('authorized I2V PENDING, UNKNOWN and RUNNING continue polling and SUCCEEDED saves once',async()=>{
     const loading=[],statuses=[],gets=[],waits=[];
-    const tasks=[{taskStatus:'RUNNING'},{taskStatus:'SUCCEEDED',videoUrl:'provider-url'}];
+    const tasks=[{taskId:'new-task',taskStatus:'PENDING'},{taskId:'new-task',taskStatus:'UNKNOWN'},
+        {taskId:'new-task',taskStatus:'RUNNING'},{taskId:'new-task',taskStatus:'SUCCEEDED',videoUrl:'provider-url'}];
     const state=prepare({activeMode:'image-to-video',setIsGenerating:value=>loading.push(value),
         setGenerationStatus:value=>statuses.push(value),wait:async ms=>waits.push(ms),
         getVideoTask:async id=>{gets.push(id);return tasks.shift();}});
     actualPolling(state);await state.scope.run();
-    assert.deepEqual(gets,['new-task','new-task']);assert.deepEqual(waits,[5000]);
+    assert.deepEqual(gets,Array(4).fill('new-task'));assert.deepEqual(waits,[5000,5000,5000]);
     assert.ok(statuses.includes('Gerando seu vídeo...'));assert.deepEqual(loading,[true,false]);
     assert.equal(state.calls.filter(call=>call[0]==='image').length,1);
     assert.equal(state.calls.filter(call=>call[0]==='upload').length,1);
@@ -249,4 +261,58 @@ test('video navigation exposes exactly the three authorized modes with no R2V en
     assert.deepEqual(modes.sort(),['image-to-video','text-to-video','video-extend']);
     const css=readFileSync(new URL('../src/pages/VideoGeneration/VideoGeneration.css',import.meta.url),'utf8');
     assert.match(css,/\.video-generation-modes\s*\{\s*display:grid;\s*grid-template-columns:repeat\(3,minmax\(0,1fr\)\);/);
+});
+
+for (const [code, expected] of [
+    ['video_creation_rejected', /não aceitou/],
+    ['video_release_unconfirmed', /liberação da reserva.*Não inicie/],
+    ['video_creation_unconfirmed', /tarefa ou reserva pode existir.*Não inicie/],
+    ['video_invalid_creation_response', /tarefa de geração válida/],
+    ['video_task_link_unconfirmed', /confirmar seu vínculo.*Não inicie/],
+]) test(`video submission maps ${code} without trusting server text`, () => {
+    const error = {response:{status:502,data:{detail:{code,message:'private-diagnostic'}}}};
+    const message = sharedErrorModule.exports.getVideoCreationErrorMessage(error);
+    assert.match(message, expected);
+    assert.doesNotMatch(message, /private-diagnostic/);
+    assert.equal(sharedMessage(error, 'fallback'), 'O serviço de geração está temporariamente indisponível. Tente novamente em alguns instantes.');
+});
+
+test('video submission recognizes legacy ambiguity but never presents unknown diagnostics',()=>{
+    const message = sharedErrorModule.exports.getVideoCreationErrorMessage;
+    const failure = detail => ({response:{status:502,data:{detail}}});
+    assert.match(message(failure('Não foi possível confirmar a geração de vídeo.')), /Não inicie outra geração/);
+    assert.equal(message(failure('private-diagnostic')), 'O serviço de geração está temporariamente indisponível. Tente novamente em alguns instantes.');
+});
+
+test('video submission warns against sending a replacement after a client timeout or lost connection',()=>{
+    const message = sharedErrorModule.exports.getVideoCreationErrorMessage;
+    for (const code of ['ECONNABORTED', 'ETIMEDOUT', 'ERR_NETWORK']) {
+        const error = {isAxiosError:true,code};
+        assert.match(message(error), /A tarefa pode ter sido criada.*Não inicie outra geração/);
+        assert.doesNotMatch(sharedMessage(error,'fallback'), /Não inicie outra geração/);
+    }
+});
+
+for (const [code, expected] of [
+    ['video_task_unavailable','Não foi possível consultar a tarefa de vídeo.'],
+    ['video_invalid_task','O serviço retornou uma tarefa de vídeo inválida.'],
+    ['video_results_unavailable','A geração terminou sem retornar o vídeo.'],
+    ['external-code','O serviço de geração está temporariamente indisponível. Tente novamente em alguns instantes.'],
+]) test(`query ${code} stops without retry, new submission or exposing external text`,async()=>{
+    const state=failureState('text-to-video',()=>{
+        throw {response:{status:502,data:{detail:{code,message:'private-diagnostic'}}}};
+    });
+    await state.scope.run();
+    assert.equal(state.errors.at(-1),expected);
+    assert.deepEqual(state.gets,['new-task']);
+    assert.deepEqual(state.waits,[]);
+    assert.deepEqual(state.calls,[['text','prompt',5]]);
+});
+
+test('legacy successful result without a URL keeps the same missing-media feedback',async()=>{
+    const state=failureState('text-to-video',()=>({taskStatus:'SUCCEEDED'}));
+    await state.scope.run();
+    assert.equal(state.errors.at(-1),'A geração terminou sem retornar o vídeo.');
+    assert.deepEqual(state.gets,['new-task']);
+    assert.deepEqual(state.calls,[['text','prompt',5]]);
 });

@@ -68,7 +68,7 @@ async function suite(report: (text: string) => void) {
     await control({ uid: p.uid, release: true });
     await getSwapTask(task); await getSwapTask(task);
     const result = await getSwapResult(task);
-    const saved = await uploadImageFromUrl(result.file_url, `users/${p.uid}/swaps`);
+    const saved = await uploadImageFromUrl(result.media.url, `users/${p.uid}/swaps`);
     await createLibraryImage(p.uid, saved, 'face-swap');
     s = await state();
     check(s.user.credits === 9.9 && s.user.reservedCredits === 0, 'Success charge mismatch');

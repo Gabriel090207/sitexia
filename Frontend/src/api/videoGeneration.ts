@@ -1,12 +1,14 @@
 import api from "./api";
 
+export type VideoCreationResponse = { taskId: string };
+
 
 export async function createImageToVideo(
     imageUrl: string,
     prompt: string,
     duration: number
 ) {
-    const response = await api.post(
+    const response = await api.post<VideoCreationResponse>(
         "/video-generation/image-to-video",
         {
             image_url: imageUrl,
@@ -18,10 +20,21 @@ export async function createImageToVideo(
 }
 
 
+export type VideoTaskResponse =
+    | { taskId: string; taskStatus: "PENDING" | "RUNNING" | "UNKNOWN" }
+    | { taskId: string; taskStatus: "SUCCEEDED"; videoUrl: string }
+    | {
+        taskId: string;
+        taskStatus: "FAILED";
+        error: { code: "video_generation_failed"; message: string };
+    };
+
+type LegacyVideoTaskFailure = { taskStatus: "FAILED"; error?: undefined; errorMsg?: unknown };
+
 export async function getVideoTask(
     taskId: string
 ) {
-    const response = await api.get(
+    const response = await api.get<VideoTaskResponse | LegacyVideoTaskFailure>(
         `/video-generation/task/${taskId}`
     );
     return response.data;
@@ -33,7 +46,7 @@ export async function createVideoExtend(
     prompt: string,
     duration: number
 ) {
-    const response = await api.post(
+    const response = await api.post<VideoCreationResponse>(
         "/video-generation/extend",
         {
             source_task_id: sourceTaskId,
@@ -66,7 +79,7 @@ export async function createTextToVideo(
     prompt: string,
     duration: number
 ) {
-    const response = await api.post(
+    const response = await api.post<VideoCreationResponse>(
         "/video-generation/text-to-video",
         {
             prompt,

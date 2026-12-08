@@ -11,11 +11,12 @@ const require = process.env.STORAGE_RULES_TEST_MODULE_ROOT
     ? createRequire(`${process.env.STORAGE_RULES_TEST_MODULE_ROOT}/package.json`) : createRequire(import.meta.url);
 const { initializeApp, deleteApp } = require('firebase/app');
 const { getAuth, connectAuthEmulator, signInAnonymously, signOut } = require('firebase/auth');
-const { getStorage, connectStorageEmulator, ref, uploadBytes, getBytes, getMetadata, deleteObject, listAll } = require('firebase/storage');
+const { initializeTestEnvironment } = require('@firebase/rules-unit-testing');
+const { getStorage, connectStorageEmulator, ref, uploadBytes, getBytes, getMetadata, getDownloadURL, deleteObject, listAll } = require('firebase/storage');
 const sessions = [];
 const bytes = new Uint8Array([137, 80, 78, 71, 1, 2, 3]);
 const denied = promise => assert.rejects(promise, error => error.code === 'storage/unauthorized');
-let owner, other, anonymous;
+let owner, other, anonymous, privilegedFixtures;
 async function session(login) {
     const app = initializeApp({ apiKey: 'demo-only-key', projectId, storageBucket: `${projectId}.appspot.com` }, randomUUID());
     const auth = getAuth(app);
@@ -26,8 +27,16 @@ async function session(login) {
     if (login) await signInAnonymously(auth);
     return value;
 }
-before(async () => { owner = await session(true); other = await session(true); anonymous = await session(false); });
-after(async () => { await Promise.all(sessions.map(async s => { await signOut(s.auth); await deleteApp(s.app); })); });
+before(async () => {
+    owner = await session(true);
+    other = await session(true);
+    anonymous = await session(false);
+    privilegedFixtures = await initializeTestEnvironment({ projectId, storage: { host: '127.0.0.1', port: 9398 } });
+});
+after(async () => {
+    if (privilegedFixtures) await privilegedFixtures.cleanup();
+    await Promise.all(sessions.map(async s => { await signOut(s.auth); await deleteApp(s.app); }));
+});
 for (const folder of ['face-swap', 'face-swap-faces', 'video-generation']) {
     test(`real Auth token: private immutable ${folder}`, async () => {
         const uid = owner.auth.currentUser.uid;
@@ -59,6 +68,23 @@ for (const folder of ['swaps', 'images', 'videos']) {
         }
     });
 }
+test('real Auth token: late managed upload remains unreadable even with a known path', async () => {
+    const uid = owner.auth.currentUser.uid;
+    for (const folder of ['swaps', 'images', 'videos']) {
+        const root = `users/${uid}/${folder}`;
+        const path = `${root}/managed/nested/${randomUUID()}.bin`;
+        await privilegedFixtures.withSecurityRulesDisabled(context =>
+            uploadBytes(ref(context.storage(), path), bytes));
+        for (const session of [owner, other, anonymous]) {
+            const object = ref(session.storage, path);
+            await denied(getBytes(object));
+            await denied(getMetadata(object));
+            await denied(getDownloadURL(object));
+            await denied(listAll(ref(session.storage, root)));
+            await denied(listAll(ref(session.storage, `${root}/managed/nested`)));
+        }
+    }
+});
 test('real Auth token: unknown namespace denied', async () => {
     await denied(uploadBytes(ref(owner.storage, `unapproved/${owner.auth.currentUser.uid}/file`), bytes));
 });

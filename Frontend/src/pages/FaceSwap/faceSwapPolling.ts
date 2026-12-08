@@ -22,6 +22,7 @@ export function isTransientTaskError(error: unknown): boolean {
     const failure = error as { response?: { status?: number; data?: { detail?: unknown } }; code?: string; name?: string; message?: string } | null;
     if (failure?.response) {
         const detail = failure.response.data?.detail;
+        if (detail && typeof detail === "object" && "code" in detail && detail.code === "face_swap_invalid_task") return false;
         if (typeof detail === "string" && /inválid|incompatível|inconsistente|incompleto|não autorizad|não encontrad/i.test(detail)) return false;
         return [502, 503, 504].includes(failure.response.status ?? 0);
     }

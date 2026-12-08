@@ -110,11 +110,11 @@ async def submit_face_swap(uid, key, material_id, source_face_id, target_url, lo
             raise HTTPException(409, "O material não está pronto para Face Swap.")
         faces = material.get("faces")
         if not isinstance(faces, list):
-            raise HTTPException(502, "A Deep retornou dados de rostos inválidos.")
+            raise HTTPException(502, "O serviço de análise retornou dados de rostos inválidos.")
         try:
             ids = {normalize_material_id(face.get("id")) for face in faces if isinstance(face, dict)}
         except ValueError:
-            raise HTTPException(502, "A Deep retornou dados de rostos inválidos.") from None
+            raise HTTPException(502, "O serviço de análise retornou dados de rostos inválidos.") from None
         if source_face_id not in ids:
             raise HTTPException(400, "O rosto não pertence ao material informado.")
         operation = finance_call(operations.reserve_face_swap_operation, uid, key, material_id,
@@ -174,6 +174,7 @@ async def finalize_linked_task(uid, task_id, *, reuse_terminal=False):
     except HTTPException:
         raise
     except (httpx.HTTPError, json.JSONDecodeError):
-        raise HTTPException(502, "Não foi possível confirmar o estado financeiro na Deep.") from None
+        raise HTTPException(502, {"code": "face_swap_financial_status_unavailable",
+                                  "message": "Não foi possível confirmar o estado financeiro do Face Swap."}) from None
     except Exception:
         raise HTTPException(503, "Não foi possível confirmar a operação financeira. Consulte novamente a mesma tarefa.") from None

@@ -67,3 +67,16 @@ test('library failure preserves saved image for display and reports partial fail
     assert.equal(mocks.saved.length, 4);
     assert.equal(mocks.registered.length, 3);
 });
+
+test('complete download failure preserves counts and never writes the library', async () => {
+    const mocks = services();
+    const attempted = [];
+    mocks.upload = async url => { attempted.push(url); throw new Error('unavailable fixture'); };
+    const requested = urls(4);
+    const outcome = await processImageResults(requested, 'user', 'batch', mocks);
+    assert.deepEqual(attempted, requested);
+    assert.equal(outcome.uploadFailures, 4);
+    assert.equal(outcome.libraryFailures, 0);
+    assert.equal(mocks.saved.length, 0);
+    assert.equal(mocks.registered.length, 0);
+});

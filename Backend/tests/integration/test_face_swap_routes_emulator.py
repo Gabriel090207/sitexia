@@ -69,9 +69,14 @@ class RouteFinanceTests(unittest.TestCase):
         self.create.assert_awaited_once()
         self.provider_response.update(taskStatus='SUCCEEDED', videoUrl='https://media.invalid/result.mp4')
         for _ in range(2):
-            self.assertEqual(self.http.get('/swap/task/' + self.task).status_code, 200)
+            polled = self.http.get('/swap/task/' + self.task)
+            self.assertEqual(polled.status_code, 200)
+            self.assertEqual(polled.json(), {'taskId': self.task, 'taskStatus': 'SUCCEEDED'})
         self.balances(3, 0)
-        self.assertEqual(self.http.post('/swap/result', json={'task_id': self.task}).status_code, 200)
+        result = self.http.post('/swap/result', json={'task_id': self.task})
+        self.assertEqual(result.status_code, 200)
+        self.assertEqual(result.json(), {'taskId': self.task, 'status': 'SUCCEEDED',
+                                        'media': {'url': 'https://media.invalid/result.mp4', 'kind': 'video'}})
         self.balances(3, 0)
 
     def test_failed_task_releases_once(self):

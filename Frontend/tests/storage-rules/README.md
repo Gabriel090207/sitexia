@@ -20,15 +20,20 @@ The emulator is stopped by `emulators:exec`. Only synthetic bytes are created;
 privileged seeding/clearing happens inside the emulator test environment.
 
 Coverage includes owner uploads/reads, anonymous/cross-account denials, immutable
-UUID inputs, nested/legacy objects, denied input listing, existing result CRUD/list
-permissions, and default-deny namespaces. `resource == null` explicitly prevents
+UUID inputs, nested/legacy objects, denied input listing, denied managed content,
+metadata, download URL lookup and writes, and default-deny namespaces.
+`resource == null` explicitly prevents
 replacing existing inputs, including when the emulator evaluates an upload through
 its create permission. These tests assert the denial rather than accepting it as
 an emulator limitation.
 
-No new MIME/size restrictions are introduced: inputs already have backend checks,
-while the full set of final-result contracts needs review before adding Rules
-limits. Existing result update/delete/list permissions remain owner-only.
+Existing MIME and size limits are preserved. Owners can still access individual
+legacy objects and list legacy subdirectories, including `managed-old/` and
+`batch/managed/`. Listings at the result roots `users/{uid}/{swaps,images,videos}`
+are denied because an authorized list includes entries under the reserved prefix.
+Listings of `users`, `users/{uid}`, `managed/` and its descendants are denied as
+well. The current library queries Firestore and has no dependency on a Storage
+root listing.
 
 Passing these tests does not validate real V4 signatures, IAM, ACLs, CORS, browser
 playback or revocation of existing Firebase download tokens. Objects outside an
@@ -36,6 +41,7 @@ owner namespace have no client access under these rules. Coordinate publication
 with current private consumers and audit legacy access before production rollout.
 
 The Auth integration suite uses two synthetic Auth Emulator accounts and one
-signed-out session, with SDK reads/writes sent only to loopback. It also verifies
-access denial after sign-out. Auth runs on 127.0.0.1:9397; Storage on 127.0.0.1:9398.
+signed-out session, with SDK reads and writes sent only to loopback. It verifies
+access denial after sign-out and for privileged fixtures simulating delayed
+managed uploads. Auth runs on 127.0.0.1:9397 and Storage on 127.0.0.1:9398.
 Sequential test files prevent privileged fixture clearing from racing other tests.

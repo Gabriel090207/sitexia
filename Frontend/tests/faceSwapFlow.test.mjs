@@ -55,6 +55,9 @@ function visit(node) {
 }
 visit(ast);
 assert.ok(handler);
+function mediaResult(url, kind = 'image', taskId = '789') {
+    return { taskId, status: 'SUCCEEDED', media: { url, kind } };
+}
 function prepare(overrides = {}) {
     const calls = [], errors = [], loading = [], results = [];
     const scope = {
@@ -70,8 +73,8 @@ function prepare(overrides = {}) {
         createMaterial: async () => { calls.push('material'); return { materialId: '123' }; },
         getMaterial: async () => ({ materialId: '123', status: 'SUCCEEDED', faces: [{ id: '456' }] }),
         createSwapTask: async () => { calls.push('task'); return { taskId: '789' }; },
-        getSwapTask: async () => ({ taskStatus: 'SUCCEEDED', imageUrls: ['https://example.com/result.png'] }),
-        getSwapResult: async () => ({ file_url: 'https://example.com/result.png' }),
+        getSwapTask: async () => ({ taskId: '789', taskStatus: 'SUCCEEDED' }),
+        getSwapResult: async () => mediaResult('https://example.com/result.png'),
         saveFaceSwapResult: async (_url,_uid,kind) => { calls.push('upload'); return {reference:'saved',mediaType:kind==='unknown'?'image':kind}; },
         createLibraryImage: async (...args) => { calls.push(['library', ...args]); },
         createLibraryVideo: async (...args) => { calls.push(['library-video', ...args]); return 'actual-library-id'; },
@@ -89,7 +92,7 @@ for (const [name, override, message, beforeTask] of [
     ['invalid faces', { getMaterial: async () => ({ materialId: '123', status: 'SUCCEEDED', faces: [null, {}] }) }, /rosto válido/, true],
     ['HTTP error', { getMaterial: async () => { throw new Error('HTTP'); } }, /Não foi possível/, true],
     ['task failed', { getSwapTask: async () => ({ taskStatus: 'FAILED' }) }, /Falha/, false],
-    ['invalid result', { getSwapResult: async () => ({}) }, /URL/, false],
+    ['invalid result', { getSwapResult: async () => ({}) }, /estado de resultado inválido/, false],
 ]) {
     test(`handler: ${name} clears loading and lock`, async () => {
         const state = prepare(override);
@@ -193,14 +196,14 @@ for(const change of ['logout','other-user','unmount'])test(`late result is not p
     while(!finish) await new Promise(resolve=>setTimeout(resolve,1));
     if(change==='unmount')state.scope.pageMounted.current=false;
     else state.scope.auth.currentUser=change==='logout'?null:{uid:'other'};
-    finish({file_url:'https://example.com/result.png'});await running;
+    finish(mediaResult('https://example.com/result.png'));await running;
     assert.equal(state.scope.presentation,undefined);
     assert.equal(state.results.length,0);
     assert.ok(!state.calls.includes('upload'));
 });
 test('video retains provider opening behavior without using image presentation',async()=>{
-    const state=prepare({getSwapTask:async()=>({taskStatus:'SUCCEEDED',videoUrl:'https://provider.invalid/output.mp4'}),
-        getSwapResult:async()=>({file_url:'https://provider.invalid/output.mp4'})});
+    const state=prepare({getSwapTask:async()=>({taskId:'789',taskStatus:'SUCCEEDED'}),
+        getSwapResult:async()=>mediaResult('https://provider.invalid/output.mp4', 'video')});
     await state.scope.run();
     assert.equal(state.scope.presentation.kind,'video');
     assert.equal(state.results.length,0);
@@ -208,7 +211,7 @@ test('video retains provider opening behavior without using image presentation',
     assert.deepEqual(state.calls.at(-1),['library-video','user','saved','789','face-swap']);
 });
 test('ambiguous task output uses the media type validated by the save helper',async()=>{
-    const state=prepare({getSwapTask:async()=>({taskStatus:'SUCCEEDED'})});
+    const state=prepare({getSwapResult:async()=>mediaResult('https://example.com/result', 'unknown')});
     await state.scope.run();
     assert.equal(state.scope.presentation.kind,'image');
     assert.equal(state.scope.presentation.reference,'saved');
@@ -217,8 +220,8 @@ test('ambiguous task output uses the media type validated by the save helper',as
 
 test('private video playback receives actual ID returned by registration, never a fabricated task ID',async()=>{
     const url='https://provider.invalid/output.mp4';
-    const state=prepare({getSwapTask:async()=>({taskStatus:'SUCCEEDED',videoUrl:url}),
-        getSwapResult:async()=>({file_url:url}),createLibraryVideo:async()=> 'firestore-random-document-id'});
+    const state=prepare({getSwapTask:async()=>({taskId:'789',taskStatus:'SUCCEEDED'}),
+        getSwapResult:async()=>mediaResult(url, 'video'),createLibraryVideo:async()=> 'firestore-random-document-id'});
     await state.scope.run();
     assert.equal(state.scope.presentation.libraryItemId,'firestore-random-document-id');
     assert.equal(state.scope.presentation.taskId,'789');
@@ -226,7 +229,7 @@ test('private video playback receives actual ID returned by registration, never 
 });
 test('failed registration preserves video reference without granting playback',async()=>{
     const url='https://provider.invalid/output.mp4';
-    const state=prepare({getSwapTask:async()=>({taskStatus:'SUCCEEDED',videoUrl:url}),getSwapResult:async()=>({file_url:url}),
+    const state=prepare({getSwapTask:async()=>({taskId:'789',taskStatus:'SUCCEEDED'}),getSwapResult:async()=>mediaResult(url, 'video'),
         createLibraryVideo:async()=>{throw Error('denied');}});
     await state.scope.run();
     assert.equal(state.scope.presentation.reference,'saved');assert.equal(state.scope.presentation.libraryItemId,undefined);
@@ -372,9 +375,9 @@ for (const kind of ['image', 'video']) test(`handler: transient task GET resumes
         getSwapTask: async id => {
             ids.push(id);
             if (++gets === 1) throw { response: { status: 503 } };
-            return { taskStatus: gets === 2 ? 'RUNNING' : 'SUCCEEDED', ...(kind === 'video' ? { videoUrl: url } : { imageUrls: [url] }) };
+            return { taskId: id, taskStatus: gets === 2 ? 'RUNNING' : 'SUCCEEDED' };
         },
-        getSwapResult: async () => ({ file_url: url }),
+        getSwapResult: async () => mediaResult(url, kind),
     });
     await state.scope.run();
     assert.deepEqual(ids, ['789', '789', '789']);
@@ -391,12 +394,12 @@ for (const kind of ['image', 'video']) test(`handler: result recovery for ${kind
     const failures = kind === 'image' ? 1 : 2;
     const state = prepare({
         isVideo: kind === 'video', videoDuration: kind === 'video' ? 5 : 0,
-        getSwapTask: async () => ({ taskStatus: 'SUCCEEDED', ...(kind === 'image' ? {imageUrls:['https://example.com/result.png']} : {videoUrl:'https://example.com/result.png'}) }),
+        getSwapTask: async () => ({ taskId: '789', taskStatus: 'SUCCEEDED' }),
         getSwapResult: async (id, signal) => {
             ids.push(id);
             assert.equal(signal.aborted, false);
-            if (++requests <= failures) throw {response:{status:502,data:{detail:'Não foi possível consultar o resultado na Deep.'}}};
-            return {file_url:'https://example.com/result.png', task_id:id};
+            if (++requests <= failures) throw {response:{status:502,data:{detail:{code:'face_swap_result_unavailable',message:'Não foi possível consultar o resultado do Face Swap.'}}}};
+            return mediaResult('https://example.com/result.png?signature=renewed', kind, id);
         },
     });
     await state.scope.run();
@@ -412,7 +415,7 @@ for (const kind of ['image', 'video']) test(`handler: result recovery for ${kind
 for (const failure of ['saveFaceSwapResult', 'createLibraryImage']) test(`handler: ${failure} error never restarts result resolution or saving`, async () => {
     let requests = 0, writes = 0;
     const state = prepare({
-        getSwapResult: async () => { requests++; return {file_url:'https://example.com/result.png'}; },
+        getSwapResult: async () => { requests++; return mediaResult('https://example.com/result.png'); },
         [failure]: async () => { writes++; throw new Error('storage error'); },
     });
     await state.scope.run();
@@ -424,7 +427,7 @@ test('result API adapter retains task ID and forwards cancellation signal', asyn
     let args;
     vm.runInNewContext(compile(read('../src/api/swap.ts')), {
         module:adapter, exports:adapter.exports,
-        require:()=>({__esModule:true,default:{post:async(...values)=>{args=values;return {data:{file_url:'https://example.com/result.png'}};}}}),
+        require:()=>({__esModule:true,default:{post:async(...values)=>{args=values;return {data:mediaResult('https://example.com/result.png')};}}}),
     });
     const controller = new AbortController();
     await adapter.exports.getSwapResult('789',controller.signal);
@@ -456,4 +459,38 @@ test('image-only selection preserves internal video support and the mobile spaci
     assert.ok(source.includes('if (selectedFile && !selectedFile.type.startsWith("image/"))'));
     assert.ok(source.includes('const [selectedFile, setSelectedFile] = useState<File | null>(null)'));
     assert.ok(source.includes('createLibraryVideo'));
+});
+
+test('normalized material selects the first face without changing decimal IDs', async () => {
+    const materialId = '1234567890123456789';
+    const taskId = '9876543210987654321';
+    const firstFace = '9223372036854775807';
+    const intent = { key: 'intent-1', target: 'target', mediaType: 'image', duration: null };
+    const submitted = [];
+    const result = await intents.startSwapTask(intent, 'original', {
+        createMaterial: async () => ({ materialId }),
+        getMaterial: async id => {
+            assert.equal(id, materialId);
+            return { materialId, status: 'SUCCEEDED', faces: [{ id: firstFace }, { id: '702' }] };
+        },
+        createSwapTask: async (...args) => {
+            submitted.push(args);
+            return { taskId, taskStatus: 'PENDING', generationId: 'local-generation' };
+        },
+        wait: load => load(),
+    });
+    assert.equal(result, taskId);
+    assert.deepEqual(submitted, [[materialId, firstFace, 'target', 'image', null, 'intent-1']]);
+});
+
+test('material errors retain safe analysis feedback without trusting the response message', () => {
+    for (const [code, message] of [
+        ['face_swap_invalid_material_status', 'O serviço retornou um estado inesperado durante a análise do material.'],
+        ['face_swap_invalid_faces', 'O serviço retornou dados de rostos inválidos.'],
+        ['face_swap_no_valid_face', 'O serviço não retornou nenhum rosto válido para a substituição.'],
+    ]) {
+        assert.equal(intents.swapOperationError({
+            response: { status: 502, data: { detail: { code, message: 'private-diagnostic' } } },
+        }), message);
+    }
 });

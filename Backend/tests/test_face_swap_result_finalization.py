@@ -50,7 +50,7 @@ class ResultFinalizationTests(unittest.IsolatedAsyncioTestCase):
         for _ in range(2):
             result = self.result()
             self.assertEqual(result.status_code, 200)
-            self.assertEqual(result.json()['file_url'], 'https://media.invalid/result.jpg')
+            self.assertEqual(result.json()['media'], {'url': 'https://media.invalid/result.jpg', 'kind': 'image'})
         self.assertEqual(self.result_fetch.await_count, 2)
         self.fetch.assert_not_awaited()
         self.assertEqual(self.state, before)
@@ -111,7 +111,7 @@ class ResultFinalizationTests(unittest.IsolatedAsyncioTestCase):
         self.result_fetch.return_value = {'taskStatus': 'SUCCEEDED', 'videoUrl': 'https://media.invalid/result.mp4'}
         response = self.result()
         self.assertEqual(response.status_code, 200)
-        self.assertEqual(response.json()['file_url'], 'https://media.invalid/result.mp4')
+        self.assertEqual(response.json()['media'], {'url': 'https://media.invalid/result.mp4', 'kind': 'video'})
 
     async def test_result_timeout_after_charge_preserves_finances(self):
         await self.finish()
@@ -120,7 +120,10 @@ class ResultFinalizationTests(unittest.IsolatedAsyncioTestCase):
         self.result_fetch.side_effect = httpx.ReadTimeout('private-detail')
         response = self.result()
         self.assertEqual(response.status_code, 502)
-        self.assertEqual(response.json(), {'detail': 'Não foi possível consultar o resultado na Deep.'})
+        self.assertEqual(response.json(), {'detail': {
+            'code': 'face_swap_result_unavailable',
+            'message': 'Não foi possível consultar o resultado do Face Swap.',
+        }})
         self.assertEqual(self.state, before)
         self.fetch.assert_not_awaited()
         self.result_fetch.assert_awaited_once()
@@ -147,6 +150,7 @@ class ResultFinalizationTests(unittest.IsolatedAsyncioTestCase):
         before = deepcopy(self.state[('users', 'alice')])
         response = self.client.get('/swap/task/' + self.task_id)
         self.assertEqual(response.status_code, 200)
+        self.assertEqual(response.json(), {'taskId': self.task_id, 'taskStatus': 'SUCCEEDED'})
         self.fetch.assert_awaited_once_with(self.task_id)
         self.result_fetch.assert_awaited_once()
         self.assertEqual(self.state[self.key]['lastConflictingStatus'], 'FAILED')

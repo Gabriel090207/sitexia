@@ -95,7 +95,7 @@ class ImageToVideoTests(unittest.IsolatedAsyncioTestCase):
     async def test_success_reserves_same_price_and_attaches_without_charging(self):
         for duration in (5, 10, 15):
             result = await self.create(AsyncMock(return_value={"taskId": "123"}), duration=duration)
-            self.assertEqual(result, {"taskId": "123"})
+            self.assertEqual(result.model_dump(), {"taskId": "123"})
             self.assertEqual(self.reserve.call_args.args[2], duration / 5 * 1.2)
         self.attach.assert_called_with("generation", "123")
         self.release.assert_not_called()
@@ -109,7 +109,8 @@ class ImageToVideoTests(unittest.IsolatedAsyncioTestCase):
                 with self.assertRaises(routes.HTTPException) as caught:
                     await self.create(AsyncMock(side_effect=error))
                 self.assertEqual(caught.exception.status_code, 502)
-                self.assertNotIn("sensitive", caught.exception.detail)
+                self.assertEqual(caught.exception.detail["code"], "video_creation_rejected")
+                self.assertNotIn("sensitive", caught.exception.detail["message"])
         self.assertEqual(self.release.call_count, 5)
         self.attach.assert_not_called()
         self.charge.assert_not_called()
@@ -118,23 +119,36 @@ class ImageToVideoTests(unittest.IsolatedAsyncioTestCase):
         for status in (408, 500, 503):
             response = httpx.Response(status, request=httpx.Request("POST", "https://provider.invalid"))
             error = httpx.HTTPStatusError("ambiguous", request=response.request, response=response)
-            with self.assertRaises(httpx.HTTPStatusError):
-                await self.create(AsyncMock(side_effect=error))
+            callback = AsyncMock(side_effect=error)
+            with self.assertRaises(routes.HTTPException) as caught:
+                await self.create(callback)
+            self.assertEqual(caught.exception.status_code, 502)
+            self.assertEqual(caught.exception.detail["code"], "video_creation_unconfirmed")
+            callback.assert_awaited_once()
         self.release.assert_not_called()
         self.attach.assert_not_called()
         self.charge.assert_not_called()
 
     async def test_network_error_keeps_reservation(self):
-        with self.assertRaises(httpx.ReadTimeout):
-            await self.create(AsyncMock(side_effect=httpx.ReadTimeout("ambiguous")))
+        callback = AsyncMock(side_effect=httpx.ReadTimeout("ambiguous"))
+        with self.assertRaises(routes.HTTPException) as caught:
+            await self.create(callback)
+        self.assertEqual(caught.exception.status_code, 502)
+        self.assertEqual(caught.exception.detail["code"], "video_creation_unconfirmed")
+        callback.assert_awaited_once()
         self.release.assert_not_called()
         self.attach.assert_not_called()
         self.charge.assert_not_called()
 
     async def test_attach_failure_does_not_release_or_charge(self):
         self.attach.side_effect = RuntimeError("persistence failure")
-        with self.assertRaises(RuntimeError):
-            await self.create(AsyncMock(return_value={"taskId": "123"}))
+        callback = AsyncMock(return_value={"taskId": "123"})
+        with self.assertRaises(routes.HTTPException) as caught:
+            await self.create(callback)
+        self.assertEqual(caught.exception.status_code, 502)
+        self.assertEqual(caught.exception.detail["code"], "video_task_link_unconfirmed")
+        self.assertNotIn("persistence failure", caught.exception.detail["message"])
+        callback.assert_awaited_once()
         self.release.assert_not_called()
         self.charge.assert_not_called()
 
@@ -142,8 +156,10 @@ class ImageToVideoTests(unittest.IsolatedAsyncioTestCase):
         for mode in ("text-to-video", "reference-to-video"):
             response = httpx.Response(400, request=httpx.Request("POST", "https://provider.invalid"))
             error = httpx.HTTPStatusError("rejected", request=response.request, response=response)
-            with self.assertRaises(httpx.HTTPStatusError):
+            with self.assertRaises(routes.HTTPException) as caught:
                 await self.create(AsyncMock(side_effect=error), mode=mode)
+            self.assertEqual(caught.exception.status_code, 502)
+            self.assertEqual(caught.exception.detail["code"], "video_creation_rejected")
         self.assertEqual(self.release.call_count, 2)
 
     async def test_logs_do_not_include_media_prompt_or_response(self):
@@ -196,7 +212,7 @@ class ImageToVideoTests(unittest.IsolatedAsyncioTestCase):
             self.release.reset_mock()
             with patch.object(routes, "get_generation_by_task_for_user", return_value={
                 "generationId": "generation", "type": "video-generation",
-            }), patch.object(routes, "get_video_task", AsyncMock(return_value={"taskStatus": status})):
+            }), patch.object(routes, "get_video_task", AsyncMock(return_value={"taskStatus": status, "videoUrl": "https://media.invalid/valid"})):
                 await routes.get_video_generation_task("123", user)
             if status == "SUCCEEDED":
                 self.charge.assert_called_once_with("generation")

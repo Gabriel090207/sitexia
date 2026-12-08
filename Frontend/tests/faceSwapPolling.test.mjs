@@ -99,7 +99,7 @@ for (const value of [null, {}, { taskStatus: 'UNKNOWN' }, { taskStatus: 'FAILED'
     await assert.rejects(clock.run(async () => { calls++; return value; })); assert.equal(calls, 1);
 });
 
-for (const detail of ['A Deep retornou uma tarefa inválida.', 'Vínculo financeiro incompatível com a tarefa consultada.']) test(`integrity errors are not retried: ${detail}`, async () => {
+for (const detail of [{code:'face_swap_invalid_task',message:'O serviço retornou uma tarefa inválida para o Face Swap.'}, 'Vínculo financeiro incompatível com a tarefa consultada.']) test(`integrity errors are not retried: ${JSON.stringify(detail)}`, async () => {
     const clock = setup(); let calls = 0;
     await assert.rejects(clock.run(async () => { calls++; throw { response: { status: 502, data: { detail } } }; }));
     assert.equal(calls, 1);

@@ -7,7 +7,7 @@ from fastapi import HTTPException
 from google.api_core.exceptions import NotFound
 
 from app.services.firebase import bucket, db
-from app.services.storage_results import authorize_result_path
+from app.services.storage_results import authorize_result_path, resolve_managed_library_object
 
 logger = logging.getLogger(__name__)
 ACCESS_SECONDS = 30 * 60
@@ -41,6 +41,7 @@ def create_video_access(uid: str, item_id: str, *, download: bool = False) -> di
     if len(paths) != 1:
         raise HTTPException(409, "Referência do resultado ambígua.")
     path = paths.pop()
+    managed = resolve_managed_library_object(db, uid, item_id, item, path, bucket.name)
     folder = path.split("/")[2]
     if folder not in {"swaps", "videos"}:
         raise HTTPException(415, "O resultado não pertence a um diretório de vídeos suportado.")
@@ -51,6 +52,16 @@ def create_video_access(uid: str, item_id: str, *, download: bool = False) -> di
         raise HTTPException(404, "Arquivo não encontrado.") from None
     except Exception:
         raise HTTPException(503, "Não foi possível validar o vídeo.") from None
+    if managed is not None:
+        managed.verify_blob(blob)
+    return sign_video_access(blob, path, download=download)
+
+
+def sign_video_access(blob, path: str, *, download: bool) -> dict:
+    """Sign a blob whose path and library authorization have already been verified."""
+    folder = path.split("/")[2]
+    if folder not in {"swaps", "videos"}:
+        raise HTTPException(415, "O resultado não pertence a um diretório de vídeos suportado.")
     generation = str(blob.generation)
     if (not re.fullmatch(r"[1-9][0-9]*", generation) or isinstance(blob.size, bool)
             or not isinstance(blob.size, int) or blob.size <= 0):

@@ -1,3 +1,4 @@
+import type { MaterialAnalysis, MaterialCreated, SwapTaskSubmitted } from "../../api/swap";
 import { FaceSwapFlowError, requireSwapId, waitForFaceSwap } from "./faceSwapPolling";
 
 export type SwapIntent = {
@@ -26,9 +27,9 @@ export function createIntent(inputs: SwapInputs): SwapIntent {
 }
 
 type Services = {
-    createMaterial: (url: string) => Promise<{ materialId?: unknown }>;
-    getMaterial: (id: string) => Promise<unknown>;
-    createSwapTask: (material: string, face: string, target: string, type: SwapIntent["mediaType"], duration: number | null, key: string) => Promise<{ taskId?: unknown }>;
+    createMaterial: (url: string) => Promise<MaterialCreated>;
+    getMaterial: (id: string) => Promise<MaterialAnalysis>;
+    createSwapTask: (material: string, face: string, target: string, type: SwapIntent["mediaType"], duration: number | null, key: string) => Promise<SwapTaskSubmitted>;
     wait?: typeof waitForFaceSwap;
 };
 
@@ -58,6 +59,9 @@ export function swapOperationError(error: unknown): string | undefined {
     const response = (error as { response?: { status?: number; data?: { detail?: unknown } } } | null)?.response;
     const detail = response?.data?.detail;
     const code = detail && typeof detail === "object" && "code" in detail ? detail.code : undefined;
+    if (code === "face_swap_invalid_material_status") return "O serviço retornou um estado inesperado durante a análise do material.";
+    if (code === "face_swap_invalid_faces") return "O serviço retornou dados de rostos inválidos.";
+    if (code === "face_swap_no_valid_face") return "O serviço não retornou nenhum rosto válido para a substituição.";
     if (response?.status === 409) {
         return ["operation_pending", "operation_pending_or_cancelled"].includes(String(code))
             ? "A operação continua sem confirmação ou foi cancelada antes do envio. O backend não confirmou devolução de créditos."

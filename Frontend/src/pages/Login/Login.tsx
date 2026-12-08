@@ -169,8 +169,6 @@ const handleSubmit = async (
 
                     setFormError("Não foi possível criar sua conta.");
 
-                    console.error(authError);
-
                     break;
 
             }
@@ -237,8 +235,6 @@ const handleSubmit = async (
             default:
 
                 setFormError("Não foi possível entrar na conta.");
-
-                console.error(authError);
 
                 break;
 
@@ -310,8 +306,6 @@ const handleGoogleLogin = async () => {
                 setFormError(
                     "Não foi possível entrar com o Google."
                 );
-
-                console.error(authError);
 
                 break;
 

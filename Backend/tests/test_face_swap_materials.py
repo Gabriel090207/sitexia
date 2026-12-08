@@ -67,10 +67,12 @@ class MaterialTests(unittest.TestCase):
     def login(self, uid):
         self.app.dependency_overrides[routes.get_current_user] = lambda: routes.AuthenticatedUser(uid, {})
 
-    def test_create_records_minimal_owner_and_preserves_response(self):
+    def test_create_records_minimal_owner_and_projects_canonical_id(self):
+        self.create.return_value = {**self.material, "materialId": int(self.material["materialId"]),
+                                    "url": "private-url", "metadata": {"duration": 16}}
         response = self.client.post("/swap/material", json={"image_url": "https://media.invalid/?token=private"})
         self.assertEqual(response.status_code, 200)
-        self.assertEqual(response.json(), self.material)
+        self.assertEqual(response.json(), {"materialId": self.material["materialId"]})
         self.db.collection.assert_called_with("face_swap_materials")
         self.db.collection.return_value.document.assert_called_with(self.material["materialId"])
         data = self.ref.create.call_args.args[0]
@@ -85,6 +87,44 @@ class MaterialTests(unittest.TestCase):
         self.assertEqual(response.status_code, 200)
         self.assertEqual(response.json(), self.material)
         self.get.assert_awaited_once_with("1234567890123456789")
+
+    def test_analysis_only_returns_ordered_valid_face_ids(self):
+        self.get.return_value = {
+            **self.material, "materialType": "VIDEO", "duration": 16, "coverUrl": "private-url",
+            "faces": [None, {"id": 123}, {"id": "0009876543210987654321", "url": "private-face"},
+                      {"id": "701", "metadata": {"private": True}}],
+        }
+        response = self.client.get("/swap/material/1234567890123456789")
+        self.assertEqual(response.status_code, 200)
+        self.assertEqual(response.json(), {
+            "materialId": self.material["materialId"], "status": "SUCCEEDED",
+            "faces": [{"id": "9876543210987654321"}, {"id": "701"}],
+        })
+        self.get.assert_awaited_once()
+
+    def test_non_success_states_omit_faces(self):
+        for status in ("PENDING", "RUNNING", "FAILED", "UNKNOWN"):
+            with self.subTest(status=status):
+                self.get.return_value = {**self.material, "status": status}
+                response = self.client.get("/swap/material/1234567890123456789")
+                self.assertEqual(response.status_code, 200)
+                self.assertEqual(response.json(), {"materialId": self.material["materialId"], "status": status})
+
+    def test_invalid_faces_and_status_are_sanitized(self):
+        cases = [
+            ({}, "face_swap_invalid_faces"),
+            ({"faces": {}}, "face_swap_invalid_faces"),
+            ({"faces": [None, {"id": True}, {"id": "0"}, {"id": 123}]}, "face_swap_no_valid_face"),
+            ({"status": ["private-diagnostic"]}, "face_swap_invalid_material_status"),
+        ]
+        for fields, code in cases:
+            with self.subTest(code=code):
+                self.get.return_value = {"materialId": self.material["materialId"], "status": "SUCCEEDED",
+                                         "private": "private-diagnostic", **fields}
+                response = self.client.get("/swap/material/1234567890123456789")
+                self.assertEqual(response.status_code, 502)
+                self.assertEqual(response.json()["detail"]["code"], code)
+                self.assertNotIn("private-diagnostic", response.text)
 
     def test_other_user_denied_without_provider_call(self):
         self.login("bob")

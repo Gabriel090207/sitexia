@@ -1,13 +1,16 @@
 import asyncio
 import json
 import logging
-from typing import Annotated
+from typing import Annotated, Literal
+from urllib.parse import urlsplit
 from uuid import uuid4
 
 import httpx
 from google.api_core.exceptions import Aborted, DeadlineExceeded, ServiceUnavailable
 
-from fastapi import APIRouter, Depends, HTTPException
+from fastapi import APIRouter, Depends, HTTPException, Request
+from fastapi.exceptions import RequestValidationError
+from fastapi.routing import APIRoute
 from starlette.concurrency import run_in_threadpool
 
 from pydantic import BaseModel, ConfigDict, Field, field_validator
@@ -52,59 +55,111 @@ def calculate_generation_cost(
     return (duration / 5) * cost_per_5_seconds
 
 
+class VideoCreationResponse(BaseModel):
+    taskId: str
+
+
+_VIDEO_CREATION_MESSAGES = {
+    "video_creation_rejected": "O serviço não aceitou a solicitação de geração de vídeo.",
+    "video_release_unconfirmed": (
+        "Não foi possível confirmar a liberação da reserva. Não inicie outra geração para substituir esta tentativa."
+    ),
+    "video_creation_unconfirmed": (
+        "Não foi possível confirmar a criação do vídeo. A tarefa ou reserva pode existir. "
+        "Não inicie outra geração para substituir esta tentativa."
+    ),
+    "video_invalid_creation_response": "A API não retornou uma tarefa de geração válida.",
+    "video_task_link_unconfirmed": (
+        "A tarefa de vídeo foi criada, mas não foi possível confirmar seu vínculo. "
+        "Não inicie outra geração para substituir esta tentativa."
+    ),
+}
+
+
+def _video_creation_error(status: int, code: str) -> HTTPException:
+    return HTTPException(status, {"code": code, "message": _VIDEO_CREATION_MESSAGES[code]})
+
+
+class _VideoCreationRoute(APIRoute):
+    def get_route_handler(self):
+        handle = super().get_route_handler()
+        fields = {"prompt", "duration", "image_url", "source_task_id"}
+
+        async def handle_creation(request: Request):
+            try:
+                return await handle(request)
+            except RequestValidationError as error:
+                # Default FastAPI validation can echo input values and extra keys.
+                raise HTTPException(422, [
+                    {"type": issue["type"],
+                     "loc": ["body", *[field for field in issue["loc"][1:] if field in fields]],
+                     "msg": "Campo ausente ou inválido."}
+                    for issue in error.errors()
+                ]) from None
+
+        return handle_creation
+
+
+creation_router = APIRouter(route_class=_VideoCreationRoute)
+
+
 async def create_reserved_video(user_id, mode, duration, create_task, *task_args):
     cost = calculate_generation_cost(mode, duration)
     # Sem chave do cliente: um retry HTTP completo é uma nova operação.
+    internal_failure_status = 503 if mode == "video-extend" else 502
     try:
         generation = reserve_generation_credits(
             user_id, str(uuid4()), cost, "video-generation", mode
         )
     except ValueError as error:
-        message = str(error)
-        status = 404 if message == "Usuário não encontrado." else (
-            402 if message == "Créditos insuficientes." else 400
-        )
-        raise HTTPException(status_code=status, detail=message) from error
+        if error.args == ("Usuário não encontrado.",):
+            raise HTTPException(404, "Usuário não encontrado.") from None
+        if error.args == ("Créditos insuficientes.",):
+            raise HTTPException(402, "Créditos insuficientes.") from None
+        raise HTTPException(400, "Não foi possível reservar créditos para a geração.") from None
+    except Exception as error:
+        logger.warning("Reserva de vídeo não confirmada: errorType=%s", type(error).__name__)
+        raise _video_creation_error(internal_failure_status, "video_creation_unconfirmed") from None
 
     generation_id = generation["generationId"]
+
+    def release_after_rejection():
+        try:
+            release_reserved_generation(generation_id)
+        except Exception:
+            logger.warning("Liberação de vídeo inconclusiva category=release_unconfirmed generationId=%s",
+                           generation_id)
+            raise _video_creation_error(internal_failure_status, "video_release_unconfirmed") from None
+
     try:
         task = await create_task(*task_args)
     except httpx.HTTPStatusError as error:
+        provider_status = error.response.status_code
         # 408 e 5xx não comprovam que o provedor deixou de criar a tarefa.
-        if 400 <= error.response.status_code < 500 and error.response.status_code != 408:
-            try:
-                release_reserved_generation(generation_id)
-            except Exception:
-                if mode != "video-extend":
-                    raise
-                logger.warning("Extensão rejeitada category=release_unconfirmed http_status=%s", error.response.status_code)
-                raise HTTPException(503, "O provedor rejeitou a extensão, mas não foi possível confirmar a liberação da reserva. Não repita a operação automaticamente.") from None
-            if mode == "video-extend":
-                logger.warning("Extensão rejeitada category=provider_rejection http_status=%s", error.response.status_code)
-                raise HTTPException(502, "O provedor não aceitou a solicitação de extensão de vídeo.") from None
-            if mode == "image-to-video":
-                logger.warning(
-                    "Image to Video rejeitado: status=%s generationId=%s",
-                    error.response.status_code, generation_id,
-                )
-                raise HTTPException(
-                    status_code=502,
-                    detail="O provedor não aceitou a solicitação de geração de vídeo.",
-                ) from None
-        else:
-            logger.warning("Criação ambígua; reserva mantida: generationId=%s", generation_id)
+        if 400 <= provider_status < 500 and provider_status != 408:
+            release_after_rejection()
+            logger.warning("Criação de vídeo rejeitada: http_status=%s generationId=%s",
+                           provider_status, generation_id)
+            raise _video_creation_error(502, "video_creation_rejected") from None
+        logger.warning("Criação de vídeo ambígua: http_status=%s generationId=%s",
+                       provider_status, generation_id)
+        raise _video_creation_error(502, "video_creation_unconfirmed") from None
+    except (httpx.HTTPError, json.JSONDecodeError) as error:
+        logger.warning("Criação de vídeo ambígua: generationId=%s errorType=%s",
+                       generation_id, type(error).__name__)
+        raise _video_creation_error(502, "video_creation_unconfirmed") from None
+    except asyncio.CancelledError:
+        logger.warning("Criação de vídeo cancelada; reserva mantida: generationId=%s", generation_id)
         raise
-    except (httpx.RequestError, json.JSONDecodeError, asyncio.CancelledError):
-        logger.warning("Criação ambígua; reserva mantida: generationId=%s", generation_id)
-        raise
-    except (ValueError, HTTPException):
-        # Validações locais dos helpers (por exemplo, conversão de sourceTaskId).
-        release_reserved_generation(generation_id)
-        raise
-    except Exception:
-        # Não há evidência suficiente para liberar em falhas inesperadas.
-        logger.warning("Criação não confirmada; reserva mantida: generationId=%s", generation_id)
-        raise
+    except (ValueError, HTTPException) as error:
+        # Preserva a liberação para validações definitivas dos helpers.
+        release_after_rejection()
+        status = error.status_code if isinstance(error, HTTPException) else internal_failure_status
+        raise _video_creation_error(status, "video_invalid_creation_response") from None
+    except Exception as error:
+        logger.warning("Criação de vídeo não confirmada; reserva mantida: generationId=%s errorType=%s",
+                       generation_id, type(error).__name__)
+        raise _video_creation_error(internal_failure_status, "video_creation_unconfirmed") from None
 
     task_id = task.get("taskId") if isinstance(task, dict) else None
     if (
@@ -113,36 +168,27 @@ async def create_reserved_video(user_id, mode, duration, create_task, *task_args
         or not str(task_id).strip()
         or "/" in str(task_id)
     ):
-        release_reserved_generation(generation_id)
-        raise HTTPException(status_code=502, detail="A API não retornou uma tarefa de geração válida.")
+        release_after_rejection()
+        raise _video_creation_error(502, "video_invalid_creation_response") from None
 
+    task_id = str(task_id)
     try:
         try:
-            attach_generation_task(generation_id, str(task_id))
+            attach_generation_task(generation_id, task_id)
         except (Aborted, DeadlineExceeded, ServiceUnavailable):
             logger.warning(
                 "Repetindo vínculo após falha transitória: generationId=%s taskId=%s",
                 generation_id, task_id,
             )
-            attach_generation_task(generation_id, str(task_id))
+            attach_generation_task(generation_id, task_id)
     except Exception:
         # A task já existe: falhar ao persistir o vínculo não autoriza liberação.
         logger.warning(
             "Falha ao vincular task; reserva mantida: generationId=%s taskId=%s",
             generation_id, task_id,
         )
-        raise
-    return task
-
-async def create_private_reference_video(*args):
-    """Keep provider exception text (which may contain URLs) out of server logs."""
-    try:
-        return await create_reserved_video(*args)
-    except HTTPException:
-        raise
-    except Exception as error:
-        logger.warning("Falha na geração de vídeo: errorType=%s", type(error).__name__)
-        raise HTTPException(502, "Não foi possível confirmar a geração de vídeo.") from None
+        raise _video_creation_error(internal_failure_status, "video_task_link_unconfirmed") from None
+    return VideoCreationResponse(taskId=task_id)
 
 
 router = APIRouter(
@@ -201,7 +247,7 @@ class TextToVideoRequest(BaseModel):
 
 
 
-@router.post("/image-to-video")
+@creation_router.post("/image-to-video", response_model=VideoCreationResponse)
 async def create_image_to_video(
     request: ImageToVideoRequest,
     current_user: Annotated[
@@ -212,7 +258,7 @@ async def create_image_to_video(
 
     reference = await run_in_threadpool(prepare_video_reference, current_user.uid, request.image_url, bounded_dimensions=True)
 
-    return await create_private_reference_video(
+    return await create_reserved_video(
         current_user.uid,
         "image-to-video",
         request.duration,
@@ -240,28 +286,70 @@ def authorize_video_task(task_id: str, uid: str) -> dict:
     return generation
 
 
-@router.get("/task/{task_id}")
+class VideoTaskPendingResponse(BaseModel):
+    taskId: str
+    taskStatus: Literal["PENDING", "RUNNING", "UNKNOWN"]
+
+
+class VideoTaskSucceededResponse(BaseModel):
+    taskId: str
+    taskStatus: Literal["SUCCEEDED"]
+    videoUrl: str
+
+
+class VideoTaskFailure(BaseModel):
+    code: Literal["video_generation_failed"]
+    message: str
+
+
+class VideoTaskFailedResponse(BaseModel):
+    taskId: str
+    taskStatus: Literal["FAILED"]
+    error: VideoTaskFailure
+
+
+VideoTaskResponse = Annotated[
+    VideoTaskPendingResponse | VideoTaskSucceededResponse | VideoTaskFailedResponse,
+    Field(discriminator="taskStatus"),
+]
+
+
+@router.get("/task/{task_id}", response_model=VideoTaskResponse)
 async def get_video_generation_task(
     task_id: str,
     current_user: Annotated[AuthenticatedUser, Depends(get_current_user)],
 ):
-    generation = authorize_video_task(task_id, current_user.uid)
+    try:
+        generation = authorize_video_task(task_id, current_user.uid)
+    except HTTPException as error:
+        if error.status_code == 404:
+            raise HTTPException(404, {"code": "video_invalid_task", "message": "Geração não encontrada."}) from None
+        raise HTTPException(503, {"code": "video_task_unavailable",
+                                  "message": "Não foi possível validar a geração."}) from None
 
     try:
         task = await get_video_task(task_id)
     except (httpx.HTTPError, json.JSONDecodeError):
-        raise HTTPException(502, "Não foi possível consultar a geração de vídeo.") from None
+        raise HTTPException(502, {"code": "video_task_unavailable",
+                                  "message": "Não foi possível consultar a tarefa de vídeo."}) from None
+    except Exception as error:
+        logger.warning("Consulta de vídeo indisponível: errorType=%s", type(error).__name__)
+        raise HTTPException(500, {"code": "video_task_unavailable",
+                                  "message": "Não foi possível consultar a tarefa de vídeo."}) from None
 
     if not isinstance(task, dict):
-        raise HTTPException(502, "Resposta inválida da geração de vídeo.")
+        raise HTTPException(502, {"code": "video_invalid_task",
+                                  "message": "Resposta inválida da geração de vídeo."})
     if "taskId" in task:
         returned_id = task["taskId"]
         if (isinstance(returned_id, bool) or not isinstance(returned_id, (str, int))
                 or str(returned_id) != task_id):
-            raise HTTPException(502, "Identidade da tarefa de vídeo incompatível.")
+            raise HTTPException(502, {"code": "video_invalid_task",
+                                  "message": "Identidade da tarefa de vídeo incompatível."})
     status = task.get("taskStatus")
     if not isinstance(status, str) or status not in {"SUCCEEDED", "FAILED", "PENDING", "RUNNING", "UNKNOWN"}:
-        raise HTTPException(502, "Estado da tarefa de vídeo inválido.")
+        raise HTTPException(502, {"code": "video_invalid_task",
+                                  "message": "Estado da tarefa de vídeo inválido."})
 
     try:
         if status == "SUCCEEDED":
@@ -278,21 +366,32 @@ async def get_video_generation_task(
             "message": "Não foi possível confirmar a finalização financeira da geração de vídeo. Não inicie outra geração para substituir esta tentativa.",
         }) from None
 
-    # Provider diagnostics are not a public response contract. Only expose the
-    # status and media fields used by the UI, never raw error bodies or metadata.
-    result = {"taskStatus": status}
-    if "taskId" in task:
-        result["taskId"] = task["taskId"]
     if status == "SUCCEEDED":
-        for field in ("videoUrl", "coverUrl"):
-            if isinstance(task.get(field), str):
-                result[field] = task[field]
-    elif status == "FAILED":
-        result["errorMsg"] = "A geração do vídeo falhou."
-    return result
+        # A disponibilidade da mídia não altera a decisão financeira já aplicada.
+        video_url = task.get("videoUrl")
+        if isinstance(video_url, str) and not any(
+            char.isspace() or ord(char) < 32 or ord(char) == 127 for char in video_url
+        ):
+            try:
+                url = urlsplit(video_url)
+                if url.scheme in ("http", "https") and url.hostname and url.username is None:
+                    url.port  # Rejeitar portas malformadas e preservar a URL original.
+                    return VideoTaskSucceededResponse(taskId=task_id, taskStatus="SUCCEEDED", videoUrl=video_url)
+            except ValueError:
+                pass
+        raise HTTPException(502, {"code": "video_results_unavailable",
+                                  "message": "A geração terminou sem retornar o vídeo."})
+
+    if status == "FAILED":
+        return VideoTaskFailedResponse(
+            taskId=task_id, taskStatus="FAILED",
+            error=VideoTaskFailure(code="video_generation_failed", message="A geração do vídeo falhou."),
+        )
+
+    return VideoTaskPendingResponse(taskId=task_id, taskStatus=status)
 
 
-@router.post("/extend")
+@creation_router.post("/extend", response_model=VideoCreationResponse)
 async def extend_video(
     request: VideoExtendRequest,
     current_user: Annotated[
@@ -303,24 +402,15 @@ async def extend_video(
 
     authorize_video_task(request.source_task_id, current_user.uid)
 
-    try:
-        return await create_reserved_video(
-            current_user.uid,
-            "video-extend",
-            request.duration,
-            create_video_extend_task,
-            request.source_task_id,
-            request.prompt,
-            request.duration
-        )
-    except HTTPException:
-        raise
-    except (httpx.HTTPError, json.JSONDecodeError):
-        logger.warning("Extensão não confirmada category=provider_unconfirmed")
-        raise HTTPException(502, "Não foi possível confirmar a extensão de vídeo. A reserva pode continuar ativa. Não inicie outra extensão para substituir esta tentativa.") from None
-    except Exception:
-        logger.warning("Extensão não confirmada category=operation_unconfirmed")
-        raise HTTPException(503, "Não foi possível confirmar a operação de extensão. A tarefa ou reserva pode existir. Não inicie outra extensão para substituir esta tentativa.") from None
+    return await create_reserved_video(
+        current_user.uid,
+        "video-extend",
+        request.duration,
+        create_video_extend_task,
+        request.source_task_id,
+        request.prompt,
+        request.duration,
+    )
 
 
 @router.post("/reference-to-video")
@@ -337,7 +427,7 @@ async def create_reference_to_video(
     raise HTTPException(410, "Referência para Vídeo está indisponível para novas gerações.")
 
 
-@router.post("/text-to-video")
+@creation_router.post("/text-to-video", response_model=VideoCreationResponse)
 async def create_text_to_video(
     request: TextToVideoRequest,
     current_user: Annotated[
@@ -346,7 +436,7 @@ async def create_text_to_video(
     ],
 ):
 
-    return await create_private_reference_video(
+    return await create_reserved_video(
         current_user.uid,
         "text-to-video",
         request.duration,
@@ -354,3 +444,6 @@ async def create_text_to_video(
         request.prompt,
         request.duration
     )
+
+
+router.include_router(creation_router)

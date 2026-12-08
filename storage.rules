@@ -45,19 +45,20 @@ service firebase.storage {
                     && fileName.matches('^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}([.][a-zA-Z0-9]{1,10})?$');
     }
 
-    match /users/{userId}/swaps/{allPaths=**} {
-      allow read, write: if request.auth != null
-                         && request.auth.uid == userId;
+    function ownsResults(userId, folder) {
+      return request.auth != null
+          && request.auth.uid == userId
+          && folder in ['swaps', 'images', 'videos'];
     }
 
-    match /users/{userId}/videos/{allPaths=**} {
-      allow read, write: if request.auth != null
-                         && request.auth.uid == userId;
+    // Exact root objects remain accessible. Listing a results root would also
+    // expose its managed entries because Storage Rules do not filter a list.
+    match /users/{userId}/{folder} {
+      allow get, write: if ownsResults(userId, folder);
     }
 
-    match /users/{userId}/images/{allPaths=**} {
-      allow read, write: if request.auth != null
-                         && request.auth.uid == userId;
+    match /users/{userId}/{folder}/{first}/{rest=**} {
+      allow get, list, write: if ownsResults(userId, folder) && first != 'managed';
     }
 
   }

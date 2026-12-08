@@ -57,8 +57,31 @@ class VideoAccessTests(unittest.TestCase):
     def url(path, token=True):
         return 'https://firebasestorage.googleapis.com/v0/b/demo-bucket/o/' + quote(path, safe='') + ('?alt=media&token=private-token' if token else '')
 
-    def request(self):
-        return self.http.post('/media/item/video-access')
+    def request(self, item_id='item'):
+        return self.http.post(f'/media/{item_id}/video-access')
+
+    def test_managed_video_uses_official_association_and_pinned_generation(self):
+        from test_managed_storage_results import ManagedStorageResultTests
+
+        fixture = ManagedStorageResultTests()
+        fixture.setUp()
+        users = self.db.collection.return_value
+        self.db.collection.side_effect = lambda name: users if name == 'users' else fixture.db.collection(name)
+        self.item = {
+            'type': 'video-generation', 'videoUrl': self.url(fixture.path).replace('%2Fmanaged', '%2f%6danaged'),
+        }
+        self.blob.generation, self.blob.size, self.blob.content_encoding = 7, 16, None
+        self.assertEqual(self.request().status_code, 403)
+        self.bucket.blob.assert_not_called()
+        result = self.request(fixture.item_id)
+        self.assertEqual(result.status_code, 200)
+        args = self.blob.generate_signed_url.call_args.kwargs
+        self.assertEqual((args['version'], args['generation'], args['response_disposition']), ('v4', '7', 'inline'))
+        self.assertNotIn('headers', args)
+        self.blob.generate_signed_url.reset_mock()
+        self.blob.generation = 8
+        self.assertEqual(self.request(fixture.item_id).status_code, 409)
+        self.blob.generate_signed_url.assert_not_called()
 
     def test_own_video_token_and_token_free_references(self):
         for token in (True, False):

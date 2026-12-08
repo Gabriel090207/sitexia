@@ -10,6 +10,9 @@ import math
 from copy import deepcopy
 
 from firebase_admin import firestore
+from app.services.image_generation_work import (
+    COLLECTION as IMAGE_WORK_COLLECTION, ImageTransferIntent, ImageWorkPhase, TransferMode,
+)
 from app.services.firestore_transactions import isolated_transactional
 from google.cloud.firestore_v1.base_query import FieldFilter
 
@@ -27,7 +30,9 @@ class InsufficientCredits(ValueError):
     """Available credits cannot cover the reservation."""
 
 
-def get_generation_by_task_for_user(task_id: str, user_id: str) -> dict | None:
+def get_generation_by_task_for_user(
+    task_id: str, user_id: str, *, include_image_intent: bool = False,
+) -> dict | None:
     """None indica ausência de vínculo; vínculo de outro usuário é rejeitado."""
     _identifier(task_id)
     _identifier(user_id)
@@ -42,7 +47,19 @@ def get_generation_by_task_for_user(task_id: str, user_id: str) -> dict | None:
     generation = matches[0].to_dict()
     if generation.get("userId") != user_id:
         raise ValueError("Geração não encontrada.")
-    return {"generationId": matches[0].id, "type": generation.get("type")}
+    result = {"generationId": matches[0].id, "type": generation.get("type")}
+    if include_image_intent and generation.get("type") == "image-generation":
+        if "reservationIntent" in generation:
+            result["reservationIntent"] = generation["reservationIntent"]
+        try:
+            intent = ImageTransferIntent.from_generation(generation)
+        except ValueError:
+            return result  # The image route denies incompatible reservation metadata.
+        if intent is None or intent.modality is TransferMode.LEGACY:
+            work = db.collection(IMAGE_WORK_COLLECTION).document(matches[0].id)
+            if work.get(field_paths=["transferMode"]).exists:
+                result["incompatibleImageWork"] = True
+    return result
 
 
 def _identifier(value: str) -> str:
@@ -153,9 +170,40 @@ def reserve_generation_credits(
 
 
 @isolated_transactional
-def _attach(transaction, generation_id, task_id):
+def _attach(transaction, generation_id, task_id, image_owner=None):
     ref, generation = _generation(transaction, generation_id)
     existing_task = generation.get("taskId")
+    if image_owner is not None and (generation.get("userId") != image_owner
+                                    or generation.get("type") != "image-generation"):
+        raise ValueError("Geração não encontrada.")
+    intent = (ImageTransferIntent.from_generation(generation)
+              if generation.get("type") == "image-generation" else None)
+    if intent is not None and intent.modality is TransferMode.MANAGED:
+        if image_owner is None or generation.get("generationId") != generation_id:
+            raise ValueError("Vínculo de imagem incompatível.")
+        if existing_task is not None and existing_task != task_id:
+            raise ValueError("A geração já possui outra tarefa vinculada.")
+        work = db.collection(IMAGE_WORK_COLLECTION).document(generation_id)
+        current = work.get(transaction=transaction).to_dict()
+        expected = {
+            "schemaVersion": 1, "workId": generation_id, "userId": image_owner,
+            "generationId": generation_id, "taskId": task_id, "type": "image-generation",
+            "intentField": "reservationIntent", "contractVersion": 1,
+            "requestedQuantity": intent.requested_quantity, "transferMode": intent.modality.value,
+        }
+        if existing_task == task_id:
+            if current is None or any(
+                type(current.get(key)) is not type(value) or current[key] != value
+                for key, value in expected.items()
+            ):
+                raise ValueError("Registro de trabalho incompatível.")
+            return generation
+        if current is not None or generation.get("creditStatus") != "reserved":
+            raise ValueError("Registro de trabalho incompatível.")
+        transaction.create(work, {
+            **expected, "phase": ImageWorkPhase.AWAITING_OBSERVATION.value, "createdAt": firestore.SERVER_TIMESTAMP,
+            "updatedAt": firestore.SERVER_TIMESTAMP, "nextCheckAt": firestore.SERVER_TIMESTAMP,
+        })
     if existing_task == task_id:
         return generation
     if existing_task is not None:
@@ -167,8 +215,11 @@ def _attach(transaction, generation_id, task_id):
     return {**generation, **updates}
 
 
-def attach_generation_task(generation_id: str, task_id: str) -> dict:
-    return _attach(db.transaction(), generation_id, _identifier(task_id))
+def attach_generation_task(generation_id: str, task_id: str, *, image_owner: str | None = None) -> dict:
+    task_id = _identifier(task_id)
+    if image_owner is None:
+        return _attach(db.transaction(), generation_id, task_id)
+    return _attach(db.transaction(), generation_id, task_id, _identifier(image_owner))
 
 
 def finalize_generation_in_transaction(transaction, generation_id, charge):

@@ -43,14 +43,14 @@ function setup() {
     return { run, waits, now: () => now, schedule: (fn, delay) => timers.set(++id, { fn, at: now + delay }) };
 }
 const http = (status, detail) => ({ response: { status, data: { detail } } });
-const valid = { success: true, status: 'SUCCEEDED', task_id: '789', file_url: 'https://media.invalid/result.jpg' };
-for (const error of [http(502, 'Não foi possível consultar o resultado na Deep.'), http(502, 'Não foi possível confirmar o estado financeiro na Deep.'), http(503), http(504), {code:'ETIMEDOUT'}, {code:'ECONNABORTED'}, {code:'ERR_NETWORK'}]) test(`transient result failure resumes: ${JSON.stringify(error)}`, async () => {
+const valid = { taskId: '789', status: 'SUCCEEDED', media: { url: 'https://media.invalid/result.jpg', kind: 'image' } };
+for (const error of [http(502, {code:'face_swap_result_unavailable',message:'Não foi possível consultar o resultado do Face Swap.'}), http(502, {code:'face_swap_financial_status_unavailable',message:'Não foi possível confirmar o estado financeiro do Face Swap.'}), http(503), http(504), {code:'ETIMEDOUT'}, {code:'ECONNABORTED'}, {code:'ERR_NETWORK'}]) test(`transient result failure resumes: ${JSON.stringify(error)}`, async () => {
     const clock = setup(); let calls = 0, active = 0; const ids = [];
     const result = await clock.run(async (id, signal) => {
         ids.push(id); assert.equal(++active, 1); assert.equal(signal.aborted, false);
         try { if (++calls === 1) throw error; return valid; } finally { active--; }
     });
-    assert.equal(result.file_url, valid.file_url); assert.deepEqual(ids, ['789', '789']); assert.equal(clock.now(), 4000);
+    assert.equal(result.media.url, valid.media.url); assert.deepEqual(ids, ['789', '789']); assert.equal(clock.now(), 4000);
 });
 test('three failed requests stop without claiming a charge or refund', async () => {
     const clock = setup(); let calls = 0;
@@ -59,14 +59,14 @@ test('three failed requests stop without claiming a charge or refund', async () 
 });
 test('two failures then success stop immediately at the third request', async () => {
     const clock = setup(); let calls = 0;
-    assert.equal((await clock.run(async () => { if (++calls < 3) throw http(503); return valid; })).file_url, valid.file_url);
+    assert.equal((await clock.run(async () => { if (++calls < 3) throw http(503); return valid; })).media.url, valid.media.url);
     assert.equal(calls, 3); assert.equal(clock.now(), 12000);
 });
 for (const error of [400,401,403,404,409,422].map(status => http(status)).concat([
-    http(502, 'A Deep retornou uma tarefa inválida.'),
+    http(502, {code:'face_swap_invalid_task',message:'O serviço retornou uma tarefa inválida para o Face Swap.'}),
     http(502, 'Estado do resultado incompatível com a operação confirmada.'),
-    http(502, 'Resposta inválida da Deep.'),
-    http(502, 'A Deep concluiu a tarefa sem retornar a URL do resultado.'),
+    http(502, 'O serviço retornou uma resposta inválida para o Face Swap.'),
+    http(502, 'A tarefa foi concluída, mas o arquivo do Face Swap está indisponível.'),
     http(503, 'Vínculo financeiro incompleto.'),
     http(503, 'Vínculo financeiro incompatível com a tarefa consultada.'),
     {code:'ERR_CANCELED'},
@@ -75,7 +75,9 @@ for (const error of [400,401,403,404,409,422].map(status => http(status)).concat
     await assert.rejects(clock.run(async () => { calls++; throw error; }), value => value === error);
     assert.equal(calls, 1);
 });
-for (const value of [null, {}, {file_url:'blob:invalid'}, {...valid,task_id:'999'}]) test(`invalid result is not retried: ${JSON.stringify(value)}`, async () => {
+for (const value of [null, {}, {...valid, media: {...valid.media, url: 'blob:invalid'}},
+    {...valid, taskId:'999'}, {...valid, taskId:789}, {...valid, status:'FAILED'},
+    {...valid, media: {...valid.media, kind:'gif'}}, {...valid, media: null}]) test(`invalid result is not retried: ${JSON.stringify(value)}`, async () => {
     const clock = setup(); let calls = 0;
     await assert.rejects(clock.run(async () => { calls++; return value; })); assert.equal(calls, 1);
 });
@@ -106,4 +108,12 @@ for (const value of [{...valid,status:'FAILED'},{...valid,success:false}]) test(
     const clock=setup();let calls=0;
     await assert.rejects(clock.run(async()=>{calls++;return value;}),/inválido/);
     assert.equal(calls,1);
+});
+
+test('normalized result accepts unknown media and keeps a renewed URL', async () => {
+    const clock = setup();
+    const url = 'https://media.invalid/result?signature=renewed';
+    const result = await clock.run(async () => ({ ...valid, media: { url, kind: 'unknown' } }));
+    assert.equal(result.media.url, url);
+    assert.equal(result.media.kind, 'unknown');
 });

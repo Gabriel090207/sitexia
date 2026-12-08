@@ -2,10 +2,11 @@
 import json
 import sys
 import unittest
-from unittest.mock import AsyncMock, Mock, patch
+from unittest.mock import AsyncMock, Mock, call, patch
 
 import httpx
-from fastapi import FastAPI
+from google.api_core.exceptions import Aborted, ServiceUnavailable
+from fastapi import FastAPI, HTTPException
 from fastapi.testclient import TestClient
 import test_image_to_video as fixtures
 
@@ -49,7 +50,7 @@ class ImageCreationErrorTests(unittest.TestCase):
         self.rejection()
         with self.assertLogs(routes.logger,level='WARNING') as logs: result=self.post()
         self.assertEqual(result.status_code,502)
-        self.assertEqual(result.json(),{'detail':'O provedor não aceitou a solicitação de geração de imagem.'})
+        self.assertEqual(result.json(),{'detail':{'code':'image_creation_rejected','message':'O serviço não aceitou a solicitação de geração de imagem.'}})
         self.release.assert_called_once_with('image-operation')
         self.reserve.assert_called_once();self.create.assert_awaited_once()
         self.attach.assert_not_called();self.charge.assert_not_called()
@@ -61,8 +62,9 @@ class ImageCreationErrorTests(unittest.TestCase):
         self.rejection();self.release.side_effect=RuntimeError(PRIVATE)
         with self.assertLogs(routes.logger,level='WARNING') as logs: result=self.post()
         self.assertEqual(result.status_code,503)
-        self.assertIn('não foi possível confirmar a liberação',result.json()['detail'])
-        self.assertIn('Não inicie outra geração',result.json()['detail'])
+        self.assertEqual(result.json()['detail']['code'],'image_release_unconfirmed')
+        self.assertIn('Não foi possível confirmar a liberação', result.json()['detail']['message'])
+        self.assertIn('Não inicie outra geração',result.json()['detail']['message'])
         self.assertNotIn(PRIVATE,result.text+' '.join(logs.output))
         self.release.assert_called_once();self.create.assert_awaited_once();self.charge.assert_not_called()
 
@@ -82,7 +84,8 @@ class ImageCreationErrorTests(unittest.TestCase):
             self.create.reset_mock();self.rejection(status)
             result=self.post()
             self.assertEqual(result.status_code,502)
-            self.assertIn('A tarefa ou reserva pode existir',result.json()['detail'])
+            self.assertEqual(result.json()['detail']['code'], 'image_creation_unconfirmed')
+            self.assertIn('A tarefa ou reserva pode existir',result.json()['detail']['message'])
             self.create.assert_awaited_once()
         self.release.assert_not_called();self.charge.assert_not_called();self.attach.assert_not_called()
 
@@ -92,7 +95,8 @@ class ImageCreationErrorTests(unittest.TestCase):
             with self.assertLogs(routes.logger,level='WARNING') as logs: result=self.post()
             self.assertEqual(result.status_code,502)
             self.assertNotIn(PRIVATE,result.text+' '.join(logs.output))
-            self.assertIn('Não inicie outra geração',result.json()['detail'])
+            self.assertEqual(result.json()['detail']['code'], 'image_creation_unconfirmed')
+            self.assertIn('Não inicie outra geração',result.json()['detail']['message'])
             self.create.assert_awaited_once()
         self.release.assert_not_called();self.charge.assert_not_called()
 
@@ -108,10 +112,108 @@ class ImageCreationErrorTests(unittest.TestCase):
                 self.create.reset_mock();self.reserve.reset_mock()
                 result=self.post(style,quantity)
                 self.assertEqual(result.status_code,200)
+                self.assertEqual(result.json(), {'taskId': '123'})
                 self.create.assert_awaited_once_with(PRIVATE,model,size,quantity)
                 self.assertAlmostEqual(self.reserve.call_args.args[2],quantity*0.2)
         self.release.assert_not_called();self.charge.assert_not_called()
-        self.attach.assert_called_with('image-operation','123')
+        self.attach.assert_called_with('image-operation','123', image_owner='alice')
+
+    def test_projects_large_id_after_link_and_keeps_existing_string_representation(self):
+        events = []
+
+        def attach(generation_id, task_id, *, image_owner):
+            events.append(("link", generation_id, task_id))
+
+        for identifier in (987654321012345678, "000987654321012345678"):
+            with self.subTest(identifier=identifier):
+                self.create.return_value = {"taskId": identifier, "model": PRIVATE,
+                                            "diagnostics": {"url": PRIVATE}, "taskStatus": "PENDING"}
+                self.attach.side_effect = attach
+                response = self.post()
+                self.assertEqual(events[-1], ("link", "image-operation", str(identifier)))
+                self.assertEqual(response.status_code, 200)
+                self.assertEqual(response.json(), {"taskId": str(identifier)})
+
+    def test_invalid_creation_ids_release_once_without_forwarding_payload(self):
+        for raw in (None, {}, {"taskId": True}, {"taskId": 1.2}, {"taskId": " "},
+                    {"taskId": "invalid/path", "diagnostics": PRIVATE}):
+            with self.subTest(raw_type=type(raw).__name__):
+                self.create.reset_mock()
+                self.release.reset_mock()
+                self.create.return_value = raw
+                response = self.post()
+                self.assertEqual(response.status_code, 502)
+                self.assertEqual(response.json()["detail"]["code"], "image_invalid_creation_response")
+                self.assertNotIn(PRIVATE, response.text)
+                self.release.assert_called_once_with("image-operation")
+                self.create.assert_awaited_once()
+        self.attach.assert_not_called()
+        self.charge.assert_not_called()
+
+    def test_invalid_creation_id_release_error_preserves_existing_http_500(self):
+        self.create.return_value = {"taskId": None}
+        self.release.side_effect = RuntimeError(PRIVATE)
+        response = self.post()
+        self.assertEqual(response.status_code, 500)
+        self.assertEqual(response.json()["detail"]["code"], "image_release_unconfirmed")
+        self.assertNotIn(PRIVATE, response.text)
+        self.release.assert_called_once_with("image-operation")
+        self.create.assert_awaited_once()
+        self.attach.assert_not_called()
+
+    def test_link_retry_only_repeats_association(self):
+        self.attach.side_effect = [Aborted(PRIVATE), None]
+        response = self.post()
+        self.assertEqual(response.status_code, 200)
+        self.assertEqual(response.json(), {"taskId": "123"})
+        self.assertEqual(self.attach.call_args_list, [call("image-operation", "123", image_owner="alice")] * 2)
+        self.create.assert_awaited_once()
+        self.release.assert_not_called()
+
+    def test_unconfirmed_link_with_and_without_retry_keeps_reservation(self):
+        for attempts in ([RuntimeError(PRIVATE)], [Aborted(PRIVATE), ServiceUnavailable(PRIVATE)]):
+            with self.subTest(link_attempts=len(attempts)):
+                self.attach.reset_mock()
+                self.create.reset_mock()
+                self.attach.side_effect = attempts
+                response = self.post()
+                self.assertEqual(response.status_code, 500)
+                self.assertEqual(response.json()["detail"]["code"], "image_task_link_unconfirmed")
+                self.assertNotIn(PRIVATE, response.text)
+                self.assertEqual(self.attach.call_args_list, [call("image-operation", "123", image_owner="alice")] * len(attempts))
+                self.create.assert_awaited_once()
+        self.release.assert_not_called()
+        self.charge.assert_not_called()
+
+    def test_insufficient_balance_and_unknown_reservation_error_are_sanitized(self):
+        self.reserve.side_effect = [ValueError("Créditos insuficientes."), ValueError(PRIVATE)]
+        insufficient = self.post()
+        self.assertEqual(insufficient.status_code, 402)
+        self.assertEqual(insufficient.json(), {"detail": "Créditos insuficientes."})
+        invalid = self.post()
+        self.assertEqual(invalid.status_code, 400)
+        self.assertNotIn(PRIVATE, invalid.text)
+        self.create.assert_not_awaited()
+        self.release.assert_not_called()
+
+    def test_unexpected_submission_error_keeps_reservation_and_status(self):
+        self.create.side_effect = RuntimeError(PRIVATE)
+        response = self.post()
+        self.assertEqual(response.status_code, 500)
+        self.assertEqual(response.json()["detail"]["code"], "image_creation_unconfirmed")
+        self.assertNotIn(PRIVATE, response.text)
+        self.create.assert_awaited_once()
+        self.release.assert_not_called()
+        self.attach.assert_not_called()
+
+    def test_definitive_helper_validation_preserves_release_and_http_status(self):
+        self.create.side_effect = HTTPException(422, PRIVATE)
+        response = self.post()
+        self.assertEqual(response.status_code, 422)
+        self.assertEqual(response.json()["detail"]["code"], "image_invalid_creation_response")
+        self.assertNotIn(PRIVATE, response.text)
+        self.release.assert_called_once_with("image-operation")
+        self.create.assert_awaited_once()
 
     def test_local_validation_stays_400_without_reservation(self):
         for args in ({'style':'unknown'},{'quantity':2},{'prompt':' '}):

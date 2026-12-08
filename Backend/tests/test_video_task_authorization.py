@@ -36,7 +36,7 @@ class VideoTaskAuthorizationTests(unittest.TestCase):
         self.reserve = Mock(return_value={'generationId': 'new-generation'})
         self.attach, self.charge, self.release = Mock(), Mock(), Mock()
         self.create = AsyncMock(return_value={'taskId': 'extended-task'})
-        self.get = AsyncMock(return_value={'taskStatus': 'SUCCEEDED', 'videoUrl': 'private-provider-result'})
+        self.get = AsyncMock(return_value={'taskStatus': 'SUCCEEDED', 'videoUrl': 'https://media.invalid/private-provider-result'})
         for name, value in [('reserve_generation_credits', self.reserve), ('attach_generation_task', self.attach),
                             ('charge_reserved_generation', self.charge), ('release_reserved_generation', self.release),
                             ('create_video_extend_task', self.create), ('get_video_task', self.get)]:
@@ -51,10 +51,11 @@ class VideoTaskAuthorizationTests(unittest.TestCase):
     def test_own_bound_task_query_and_extension_preserve_contract(self):
         result = self.http.get('/video-generation/task/123')
         self.assertEqual(result.status_code, 200)
-        self.assertEqual(result.json()['videoUrl'], 'private-provider-result')
+        self.assertEqual(result.json()['videoUrl'], 'https://media.invalid/private-provider-result')
         self.charge.assert_called_once_with('generation-123')
         result = self.extend('123')
         self.assertEqual(result.status_code, 200, result.text)
+        self.assertEqual(result.json(), {"taskId": "extended-task"})
         self.create.assert_awaited_once_with('123', 'synthetic', 5)
         self.reserve.assert_called_once()
         self.attach.assert_called_once_with('new-generation', 'extended-task')

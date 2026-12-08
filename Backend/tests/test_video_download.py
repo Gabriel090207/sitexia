@@ -69,18 +69,22 @@ class VideoDownloadTests(unittest.TestCase):
     def test_unknown_mime_is_not_guessed_to_be_video(self):
         self.item = {'imageUrl':self.url('users/alice/swaps/file.mp4')}
         self.blob.content_type = 'application/octet-stream'
+        self.blob.download_as_bytes.return_value = b'\x00\x00\x00\x18ftypisom\x00\x00\x02\x00isommp42'
         self.assertEqual(self.request().status_code,415)
         self.blob.generate_signed_url.assert_not_called()
-        self.blob.download_as_bytes.assert_not_called()
+        self.blob.download_as_bytes.assert_called_once_with(raw_download=True)
 
     def test_image_downloads_preserve_existing_contract(self):
+        from test_download_authorization import fixture
+
+        raw = fixture('png')
         self.blob.content_type = 'image/png'
-        self.blob.download_as_bytes.return_value = b'image'
+        self.blob.download_as_bytes.return_value = raw
         for kind,folder in [('face-swap','swaps'), ('image-generation','images/batch/0')]:
             self.item = {'type':kind,'imageUrl':self.url(f'users/alice/{folder}/image.png')}
             response = self.request()
             self.assertEqual(response.status_code,200)
-            self.assertEqual(response.content,b'image')
+            self.assertEqual(response.content,raw)
             self.assertEqual(response.headers['content-type'],'image/png')
             self.assertIn('attachment;',response.headers['content-disposition'])
         self.blob.generate_signed_url.assert_not_called()

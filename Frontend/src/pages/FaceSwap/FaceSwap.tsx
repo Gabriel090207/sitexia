@@ -1,7 +1,7 @@
 import PrivateLibraryVideo from "../Library/PrivateLibraryVideo";
 import PrivateFaceSwapImage from "./PrivateFaceSwapImage";
 import { createIntent, startSwapTask, swapOperationError } from "./faceSwapIntent";
-import { FaceSwapFlowError, requireResultUrl, waitForFaceSwap } from "./faceSwapPolling";
+import { FaceSwapFlowError, waitForFaceSwap } from "./faceSwapPolling";
 import { resolveFaceSwapResult } from "./faceSwapResult";
 import { getGenerationErrorMessage } from "../../utils/generationErrors";
 import { formatCredits } from "../../utils/formatCredits";
@@ -293,7 +293,7 @@ async function handleGenerateSwap() {
             createSwapTask: (...args) => { requireCurrentSession(); return createSwapTask(...args); },
         });
         requireCurrentSession();
-        const completed = await waitForFaceSwap(signal => getSwapTask(taskId, signal), "taskStatus", "o processamento do Face Swap", undefined, undefined, {
+        await waitForFaceSwap(signal => getSwapTask(taskId, signal), "taskStatus", "o processamento do Face Swap", undefined, undefined, {
             signal: controller.signal,
             isCurrent: () => pageMounted.current && auth.currentUser === user,
         });
@@ -302,10 +302,8 @@ async function handleGenerateSwap() {
             signal: controller.signal,
             isCurrent: () => pageMounted.current && auth.currentUser === user,
         });
-        const url = requireResultUrl(result?.file_url);
+        const { url, kind } = result.media;
         if (!pageMounted.current || auth.currentUser !== user) throw new FaceSwapFlowError("A sessão mudou.");
-        const kind = completed.videoUrl === url ? "video"
-            : Array.isArray(completed.imageUrls) && completed.imageUrls.includes(url) ? "image" : "unknown";
         setPrivateImageUrl("");
         setPrivateResult({ owner: user, taskId, kind });
         savingResult = true;

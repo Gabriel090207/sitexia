@@ -19,28 +19,52 @@ class ResultTests(unittest.TestCase):
         return self.client.post("/swap/result", json={"task_id": task_id})
 
     def test_owner_video_result_preserves_contract(self):
-        self.task.update(coverUrl="https://media.invalid/cover", materialId="1234567890123456789")
+        self.task.update(
+            videoUrl="https://media.invalid/opaque?token=renewed",
+            imageUrls=["https://media.invalid/image.png"],
+            coverUrl="https://media.invalid/cover", materialId="1234567890123456789",
+            diagnostics={"private": True},
+        )
         response = self.result("0009876543210987654321")
         self.assertEqual(response.status_code, 200)
         self.assertEqual(response.json(), {
-            "success": True, "status": "SUCCEEDED", "file_url": self.task["videoUrl"],
-            "task_id": self.task["taskId"], "cover_url": self.task["coverUrl"],
-            "material_id": self.task["materialId"],
+            "taskId": self.task["taskId"], "status": "SUCCEEDED",
+            "media": {"url": self.task["videoUrl"], "kind": "video"},
         })
         self.task_get.assert_awaited_once_with("/openapi/v1/tasks/9876543210987654321", log_response=False)
         self.db.collection.assert_called_with("face_swap_tasks")
         self.debit.assert_not_called()
         self.ref.create.assert_not_called()
 
-    def test_owner_image_result_and_optional_fields(self):
+    def test_legacy_image_result_skips_invalid_video_and_invalid_images(self):
         self.task_get.return_value = {
-            "taskStatus": "SUCCEEDED", "imageUrls": ["invalid", "https://media.invalid/image.png?token=private"],
+            "taskStatus": "SUCCEEDED", "videoUrl": "invalid",
+            "imageUrls": ["invalid", "https://media.invalid/animated.gif?token=private",
+                          "https://media.invalid/second.png"],
         }
         response = self.result()
         self.assertEqual(response.status_code, 200)
         self.assertEqual(response.json(), {
-            "success": True, "status": "SUCCEEDED", "file_url": "https://media.invalid/image.png?token=private",
+            "taskId": self.task["taskId"], "status": "SUCCEEDED",
+            "media": {"url": "https://media.invalid/animated.gif?token=private", "kind": "image"},
         })
+
+    def test_result_classifies_renewed_url_independently_of_polling_snapshot(self):
+        self.task_get.side_effect = [
+            {**self.task, "videoUrl": "https://media.invalid/result?signature=old"},
+            {**self.task, "videoUrl": "https://media.invalid/result?signature=new"},
+        ]
+        task_id = self.task["taskId"]
+        polled = self.client.get("/swap/task/" + task_id)
+        self.assertEqual(polled.status_code, 200)
+        self.assertEqual(polled.json(), {"taskId": task_id, "taskStatus": "SUCCEEDED"})
+        result = self.result(task_id)
+        self.assertEqual(result.status_code, 200)
+        self.assertEqual(result.json(), {
+            "taskId": task_id, "status": "SUCCEEDED",
+            "media": {"url": "https://media.invalid/result?signature=new", "kind": "video"},
+        })
+        self.task_create.assert_not_awaited()
 
     def test_unauthenticated_denied_before_storage_or_provider(self):
         self.app.dependency_overrides.clear()

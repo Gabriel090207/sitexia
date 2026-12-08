@@ -29,8 +29,13 @@ service cloud.firestore {
           && profile(request.resource.data);
     }
     match /users/{uid}/swaps/{itemId} {
-      allow read, delete: if owner(uid);
-      allow create, update: if owner(uid)
+      function clientLibraryItem() {
+        // Reserve the namespace by document ID, independent of document data.
+        return !itemId.matches('(?s)xia-media-.*');
+      }
+      allow read: if owner(uid);
+      allow delete: if owner(uid) && clientLibraryItem();
+      allow create, update: if owner(uid) && clientLibraryItem()
           && request.resource.data.keys().hasOnly([
             'imageUrl', 'videoUrl', 'taskId', 'type', 'mediaType', 'createdAt'
           ])
@@ -44,7 +49,7 @@ service cloud.firestore {
     // Admin SDK uses IAM, not these client rules. Financial/history/payment,
     // ownership and unknown documents have no direct frontend access.
     // Includes generations, topups/payment_attempts, credit_transactions,
-    // subscriptions, users/{uid}/subscriptions, face_swap_tasks/materials.
+    // subscriptions, users/{uid}/subscriptions, face_swap_tasks/materials and media_transfers.
     match /{document=**} {
       allow read, write: if false;
     }

@@ -13,7 +13,7 @@ const require = process.env.STORAGE_RULES_TEST_MODULE_ROOT
     ? createRequire(`${process.env.STORAGE_RULES_TEST_MODULE_ROOT}/package.json`)
     : createRequire(import.meta.url);
 const { initializeTestEnvironment } = require('@firebase/rules-unit-testing');
-const { ref, uploadBytes, getBytes, getMetadata, deleteObject, updateMetadata, listAll } = require('firebase/storage');
+const { ref, uploadBytes, getBytes, getMetadata, getDownloadURL, deleteObject, updateMetadata, list, listAll } = require('firebase/storage');
 let env;
 const storage = uid => (uid ? env.authenticatedContext(uid) : env.unauthenticatedContext()).storage();
 const denied = action => assert.rejects(action, error => error.code === 'storage/unauthorized');
@@ -67,6 +67,56 @@ for (const folder of ['face-swap', 'face-swap-faces', 'video-generation']) {
     });
 }
 for (const [folder, mime] of [['swaps', 'image/png'], ['images', 'image/png'], ['videos', 'video/mp4']]) {
+    test(`results ${folder}: managed object and descendants deny direct client access`, async () => {
+        const prefix = `users/alice/${folder}/managed`;
+        const name = `xia-media-${'a'.repeat(64)}.png`;
+        for (const path of [prefix, `${prefix}/${name}`, `${prefix}/unexpected/nested/${name}`]) {
+            await seed(path);
+            for (const uid of ['alice', 'bob', undefined]) {
+                const object = ref(storage(uid), path);
+                await denied(getBytes(object));
+                await denied(getMetadata(object));
+                await denied(getDownloadURL(object));
+                await denied(uploadBytes(object, new Uint8Array([9])));
+                await denied(updateMetadata(object, { customMetadata: { altered: 'yes' } }));
+                await denied(deleteObject(object));
+            }
+            await env.withSecurityRulesDisabled(async context => {
+                const object = ref(context.storage(), path);
+                assert.deepEqual(new Uint8Array(await getBytes(object)), bytes);
+            });
+        }
+        for (const suffix of ['new.png', 'nested/new.png']) {
+            await denied(uploadBytes(ref(storage('alice'), `${prefix}/${suffix}`), bytes));
+        }
+    });
+    test(`results ${folder}: managed listings and parent listings deny every client`, async () => {
+        const root = `users/alice/${folder}`;
+        await seed(`${root}/managed/root.png`);
+        await seed(`${root}/managed/unexpected/nested/file.png`);
+        await seed(`${root}/legacy/nested.png`);
+        for (const uid of ['alice', 'bob', undefined]) {
+            for (const prefix of ['', 'users', 'users/alice', root, `${root}/managed`,
+                `${root}/managed/unexpected`, `${root}/managed/unexpected/nested`]) {
+                await denied(listAll(ref(storage(uid), prefix)));
+                await denied(list(ref(storage(uid), prefix), { maxResults: 1 }));
+            }
+        }
+        assert.equal((await listAll(ref(storage('alice'), `${root}/legacy`))).items.length, 1);
+    });
+    test(`results ${folder}: managed-like legacy names remain writable`, async () => {
+        const prefix = `users/alice/${folder}`;
+        for (const path of [
+            prefix, `${prefix}/managed.png`, `${prefix}/managed-old/file.png`,
+            `${prefix}/batch/managed/file.png`,
+        ]) {
+            const object = ref(storage('alice'), path);
+            await uploadBytes(object, bytes, { contentType: mime });
+            await updateMetadata(object, { customMetadata: { synthetic: 'true' } });
+            assert.deepEqual(new Uint8Array(await getBytes(object)), bytes);
+            await deleteObject(object);
+        }
+    });
     for (const nested of [false, true]) {
         test(`results ${folder} nested=${nested}: owner upload/read, others denied`, async () => {
             const path = `users/alice/${folder}/${nested ? 'batch/0/' : ''}result.bin`;

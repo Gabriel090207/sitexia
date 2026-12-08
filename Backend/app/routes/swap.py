@@ -1,6 +1,6 @@
 import json
 import logging
-from typing import Annotated, Literal
+from typing import Annotated, Literal, get_args
 from urllib.parse import urlsplit
 
 import httpx
@@ -53,7 +53,31 @@ class ResolveTaskRequest(BaseModel):
     task_id: str
 
 
-@router.post("/material")
+MaterialStatus = Literal["PENDING", "RUNNING", "SUCCEEDED", "FAILED", "UNKNOWN"]
+_MATERIAL_STATES = frozenset(get_args(MaterialStatus))
+
+
+class MaterialCreatedResponse(BaseModel):
+    materialId: str
+
+
+class MaterialFaceResponse(BaseModel):
+    id: str
+
+
+class MaterialStatusResponse(BaseModel):
+    materialId: str
+    status: MaterialStatus
+    faces: list[MaterialFaceResponse] | None = None
+
+
+class SwapTaskSubmittedResponse(BaseModel):
+    taskId: str
+    taskStatus: Literal["PENDING", "SUCCEEDED", "FAILED"]
+    generationId: str
+
+
+@router.post("/material", response_model=MaterialCreatedResponse)
 async def create_swap_material(
     request: CreateMaterialRequest,
     current_user: Annotated[
@@ -65,15 +89,15 @@ async def create_swap_material(
     signed_url = prepare_original_url(current_user.uid, request.image_url)
     try:
         material = await create_material(signed_url)
-    except (httpx.HTTPError, json.JSONDecodeError):
-        raise HTTPException(502, "Não foi possível criar o material na Deep.") from None
+    except (httpx.HTTPError, ValueError):
+        raise HTTPException(502, "Não foi possível criar o material para o Face Swap.") from None
     try:
         material_id = normalize_material_id(
             material.get("materialId") if isinstance(material, dict) else None
         )
     except ValueError:
         logging.getLogger(__name__).warning("Deep returned material without valid ID: uid=%s", current_user.uid)
-        raise HTTPException(502, "A Deep retornou um material inválido.") from None
+        raise HTTPException(502, "O serviço de análise retornou um material inválido.") from None
     try:
         register_material_owner(material_id, current_user.uid)
     except HTTPException:
@@ -82,32 +106,61 @@ async def create_swap_material(
             material_id, current_user.uid,
         )
         raise
-    return material
+    return MaterialCreatedResponse(materialId=material_id)
 
 
-@router.get("/material/{material_id}")
-async def get_swap_material(
-    material_id: str,
-    current_user: Annotated[AuthenticatedUser, Depends(get_current_user)],
-):
+async def _load_owned_material(material_id: str, uid: str) -> dict:
     try:
         material_id = normalize_material_id(material_id)
     except ValueError:
         raise HTTPException(404, "Material não encontrado.") from None
-    require_material_owner(material_id, current_user.uid)
+    require_material_owner(material_id, uid)
     try:
         material = await get_material(material_id)
         returned_id = normalize_material_id(
             material.get("materialId") if isinstance(material, dict) else None
         )
     except (httpx.HTTPError, json.JSONDecodeError, ValueError):
-        raise HTTPException(502, "Não foi possível consultar o material na Deep.") from None
+        raise HTTPException(502, "Não foi possível consultar o material do Face Swap.") from None
     if returned_id != material_id:
-        raise HTTPException(502, "A Deep retornou um material inválido.")
+        raise HTTPException(502, "O serviço de análise retornou um material inválido.")
     return material
 
 
-@router.post("/task")
+@router.get("/material/{material_id}", response_model=MaterialStatusResponse, response_model_exclude_none=True)
+async def get_swap_material(
+    material_id: str,
+    current_user: Annotated[AuthenticatedUser, Depends(get_current_user)],
+):
+    material = await _load_owned_material(material_id, current_user.uid)
+    material_id = normalize_material_id(material["materialId"])
+    status = material.get("status")
+    if not isinstance(status, str) or status not in _MATERIAL_STATES:
+        raise HTTPException(502, {"code": "face_swap_invalid_material_status",
+                                  "message": "O serviço retornou um estado inesperado durante a análise do material."})
+    if status != "SUCCEEDED":
+        return MaterialStatusResponse(materialId=material_id, status=status)
+
+    raw_faces = material.get("faces")
+    if not isinstance(raw_faces, list):
+        raise HTTPException(502, {"code": "face_swap_invalid_faces",
+                                  "message": "O serviço retornou dados de rostos inválidos."})
+    faces = []
+    for face in raw_faces:
+        if not isinstance(face, dict) or not isinstance(face.get("id"), str):
+            continue
+        try:
+            face_id = normalize_swap_id(face.get("id"))
+        except ValueError:
+            continue
+        faces.append(MaterialFaceResponse(id=face_id))
+    if raw_faces and not faces:
+        raise HTTPException(502, {"code": "face_swap_no_valid_face",
+                                  "message": "O serviço não retornou nenhum rosto válido para a substituição."})
+    return MaterialStatusResponse(materialId=material_id, status=status, faces=faces)
+
+
+@router.post("/task", response_model=SwapTaskSubmittedResponse)
 async def create_swap_task(
     request: CreateSwapTaskRequest,
     current_user: Annotated[AuthenticatedUser, Depends(get_current_user)],
@@ -122,13 +175,39 @@ async def create_swap_task(
     # Ownership is checked on replays too; provider metadata is only fetched for
     # a new intent. Client media_type/video_duration never determine the price.
     require_material_owner(material_id, current_user.uid)
-    return await submit_face_swap(
+    submitted = await submit_face_swap(
         current_user.uid, idempotency_key, material_id, source_face_id,
         request.target_face_url,
-        lambda identifier: get_swap_material(identifier, current_user), create_task,
+        lambda identifier: _load_owned_material(identifier, current_user.uid), create_task,
+    )
+    return SwapTaskSubmittedResponse(
+        taskId=submitted["taskId"],
+        taskStatus=submitted["taskStatus"],
+        generationId=submitted["generationId"],
     )
 
-@router.get("/task/{task_id}")
+
+TaskStatus = Literal["PENDING", "RUNNING", "SUCCEEDED", "FAILED", "UNKNOWN"]
+ResultMediaKind = Literal["image", "video", "unknown"]
+
+
+class SwapTaskStatusResponse(BaseModel):
+    taskId: str
+    taskStatus: TaskStatus
+
+
+class SwapResultMediaResponse(BaseModel):
+    url: str
+    kind: ResultMediaKind
+
+
+class SwapResultResponse(BaseModel):
+    taskId: str
+    status: Literal["SUCCEEDED"]
+    media: SwapResultMediaResponse
+
+
+@router.get("/task/{task_id}", response_model=SwapTaskStatusResponse)
 async def get_swap_task(
     task_id: str,
     current_user: Annotated[AuthenticatedUser, Depends(get_current_user)],
@@ -143,15 +222,20 @@ async def get_swap_task(
         task = await get_deep_response(f"/openapi/v1/tasks/{task_id}", log_response=False)
         returned_id = normalize_swap_id(task.get("taskId") if isinstance(task, dict) else None)
     except (httpx.HTTPError, json.JSONDecodeError, ValueError):
-        raise HTTPException(502, "Não foi possível consultar a tarefa na Deep.") from None
+        raise HTTPException(502, {"code": "face_swap_task_unavailable",
+                                  "message": "Não foi possível consultar a tarefa do Face Swap."}) from None
     if returned_id != task_id:
-        raise HTTPException(502, "A Deep retornou uma tarefa inválida.")
-    if financial is not None and financial.get("creditStatus") in ("charged", "released"):
-        task["taskStatus"] = financial["status"]
-    return task
+        raise HTTPException(502, {"code": "face_swap_invalid_task",
+                                  "message": "O serviço retornou uma tarefa inválida para o Face Swap."})
+    status = (financial["status"] if financial is not None and financial.get("creditStatus") in ("charged", "released")
+              else task.get("taskStatus"))
+    if not isinstance(status, str) or status not in get_args(TaskStatus):
+        raise HTTPException(502, {"code": "face_swap_invalid_task",
+                                  "message": "O serviço retornou uma tarefa inválida para o Face Swap."})
+    return SwapTaskStatusResponse(taskId=task_id, taskStatus=status)
 
 
-@router.post("/result")
+@router.post("/result", response_model=SwapResultResponse)
 async def get_swap_result(
     request: ResolveTaskRequest,
     current_user: Annotated[AuthenticatedUser, Depends(get_current_user)],
@@ -173,19 +257,22 @@ async def get_swap_result(
         # Não repassar respostas/URLs do provedor em erros ou logs.
         raise HTTPException(
             status_code=502,
-            detail="Não foi possível consultar o resultado na Deep.",
+            detail={"code": "face_swap_result_unavailable",
+                    "message": "Não foi possível consultar o resultado do Face Swap."},
         ) from None
 
     if not isinstance(task, dict):
-        raise HTTPException(status_code=502, detail="Resposta inválida da Deep.")
+        raise HTTPException(status_code=502, detail="O serviço retornou uma resposta inválida para o Face Swap.")
 
     if "taskId" in task:
         try:
             returned_id = normalize_swap_id(task["taskId"])
         except ValueError:
-            raise HTTPException(502, "A Deep retornou uma tarefa inválida.") from None
+            raise HTTPException(502, {"code": "face_swap_invalid_task",
+                                  "message": "O serviço retornou uma tarefa inválida para o Face Swap."}) from None
         if returned_id != task_id:
-            raise HTTPException(502, "A Deep retornou uma tarefa inválida.")
+            raise HTTPException(502, {"code": "face_swap_invalid_task",
+                                  "message": "O serviço retornou uma tarefa inválida para o Face Swap."})
 
     status = (financial["status"] if financial is not None and financial.get("creditStatus") in ("charged", "released")
               else task.get("taskStatus"))
@@ -194,7 +281,7 @@ async def get_swap_result(
     if status == "FAILED":
         raise HTTPException(status_code=422, detail="O processamento do Face Swap falhou.")
     if status != "SUCCEEDED":
-        raise HTTPException(status_code=502, detail="Estado de tarefa inválido retornado pela Deep.")
+        raise HTTPException(status_code=502, detail="O serviço retornou um estado inválido para a tarefa do Face Swap.")
 
     # A committed charge is financial evidence, not proof that a conflicting
     # provider response contains an available result. GET retains the existing
@@ -202,13 +289,12 @@ async def get_swap_result(
     if financial is not None and task.get("taskStatus") != "SUCCEEDED":
         raise HTTPException(502, "Estado do resultado incompatível com a operação confirmada.")
 
-    candidates = [task.get("videoUrl")]
+    candidates: list[tuple[object, ResultMediaKind]] = [(task.get("videoUrl"), "video")]
     image_urls = task.get("imageUrls")
     if isinstance(image_urls, list):
-        candidates.extend(image_urls)
+        candidates.extend((url, "image") for url in image_urls)
 
-    file_url = None
-    for candidate in candidates:
+    for candidate, kind in candidates:
         if not isinstance(candidate, str) or not candidate or any(char.isspace() for char in candidate):
             continue
         try:
@@ -218,23 +304,10 @@ async def get_swap_result(
         except ValueError:
             continue
         if url.scheme in ("http", "https") and host:
-            file_url = candidate
-            break
+            return SwapResultResponse(
+                taskId=task_id,
+                status="SUCCEEDED",
+                media=SwapResultMediaResponse(url=candidate, kind=kind),
+            )
 
-    if file_url is None:
-        raise HTTPException(status_code=502, detail="A Deep concluiu a tarefa sem retornar a URL do resultado.")
-
-    result = {
-        "success": True,
-        "status": status,
-        "file_url": file_url,
-    }
-    # Manter os campos auxiliares somente quando fornecidos pela OpenAPI.
-    for source, target in (
-        ("taskId", "task_id"),
-        ("coverUrl", "cover_url"),
-        ("materialId", "material_id"),
-    ):
-        if task.get(source) is not None:
-            result[target] = task[source]
-    return result
+    raise HTTPException(status_code=502, detail="A tarefa foi concluída, mas o arquivo do Face Swap está indisponível.")

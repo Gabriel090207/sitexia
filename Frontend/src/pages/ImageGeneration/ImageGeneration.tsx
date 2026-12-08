@@ -3,7 +3,14 @@ import auth from "../../firebase/auth";
 import { processImageResults } from "./processImageResults";
 import { formatCredits } from "../../utils/formatCredits";
 import "./ImageGeneration.css";
-import { getGenerationErrorMessage } from "../../utils/generationErrors";
+import {
+    getGenerationErrorMessage,
+    getImageCreationErrorMessage,
+    getImageTaskFailureCodeMessage,
+    getImageTaskFailureMessage,
+    getImageTaskQueryErrorMessage,
+    imageGenerationFallback,
+} from "../../utils/generationErrors";
 
 import { Link } from "react-router-dom";
 
@@ -297,10 +304,7 @@ async function waitForImageTask(
             task.taskStatus === "FAILED"
         ) {
 
-            throw new Error(
-                task.errorMsg ||
-                "A geração da imagem falhou."
-            );
+            return task;
 
         }
 
@@ -335,19 +339,21 @@ async function handleGenerateImage() {
     }
 
     generationInFlight.current = true;
+    let creatingTask = true;
     try {
 
         setIsGenerating(true);
         setError("");
         setGeneratedImages([]);
 
-        // 1. Cria a task na DeepSwap
+        // 1. Cria a tarefa de geração
         const task =
             await createTextToImage(
                 prompt,
                 "realistic",
                 quantity
             );
+        creatingTask = false;
 
      
        
@@ -357,6 +363,12 @@ async function handleGenerateImage() {
             await waitForImageTask(
                 task.taskId
             );
+        if (result.taskStatus === "FAILED") {
+            setError(result.error
+                ? getImageTaskFailureCodeMessage(result.error.code)
+                : getImageTaskFailureMessage(result.errorMsg));
+            return;
+        }
 
        
 
@@ -390,18 +402,15 @@ async function handleGenerateImage() {
 
     } catch (error) {
 
-        console.error(
-            "Erro ao gerar imagem:",
-            error
-        );
-
         setError(
-            getGenerationErrorMessage(
-                error,
-                error instanceof Error && error.message === "A API retornou uma URL de imagem inválida."
-                    ? error.message
-                    : "Não foi possível gerar a imagem. Tente novamente."
-            )
+            creatingTask
+                ? getImageCreationErrorMessage(error)
+                : getImageTaskQueryErrorMessage(error) ?? getGenerationErrorMessage(
+                    error,
+                    error instanceof Error && error.message === "A API retornou uma URL de imagem inválida."
+                        ? error.message
+                        : imageGenerationFallback
+                )
         );
 
     } finally {

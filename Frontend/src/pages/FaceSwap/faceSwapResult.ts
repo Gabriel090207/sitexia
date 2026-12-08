@@ -1,3 +1,4 @@
+import type { SwapResult } from "../../api/swap";
 import { FaceSwapFlowError, isTransientTaskError, requireResultUrl, requireSwapId } from "./faceSwapPolling";
 
 function canRetryResult(error: unknown): boolean {
@@ -6,8 +7,10 @@ function canRetryResult(error: unknown): boolean {
     // Known backend 502 validation failures must not be retried as outages.
     if (response?.status === 502) {
         const detail = response.data?.detail;
-        return detail === undefined || detail === "Não foi possível consultar o resultado na Deep."
-            || detail === "Não foi possível confirmar o estado financeiro na Deep.";
+        if (detail === undefined) return true;
+        if (!detail || typeof detail !== "object" || !("code" in detail)) return false;
+        return detail.code === "face_swap_result_unavailable"
+            || detail.code === "face_swap_financial_status_unavailable";
     }
     return true;
 }
@@ -17,7 +20,7 @@ export async function resolveFaceSwapResult(
     taskId: string,
     fetchResult: (taskId: string, signal: AbortSignal) => Promise<unknown>,
     options: { signal?: AbortSignal; isCurrent?: () => boolean; timeoutMs?: number } = {},
-): Promise<Record<string, unknown>> {
+): Promise<SwapResult> {
     requireSwapId(taskId);
     const controller = new AbortController();
     const deadline = Date.now() + (options.timeoutMs ?? 60_000);
@@ -39,7 +42,7 @@ export async function resolveFaceSwapResult(
             controller.signal.addEventListener("abort", onAbort, { once: true });
             timer = setTimeout(() => { reject(unavailable()); controller.abort(); }, Math.max(0, deadline - Date.now()));
         });
-        const resolve = async () => {
+        const resolve = async (): Promise<SwapResult> => {
             for (let attempt = 0; attempt < 3; attempt++) {
                 check();
                 let response: unknown;
@@ -59,14 +62,23 @@ export async function resolveFaceSwapResult(
                     throw new FaceSwapFlowError("O serviço retornou um resultado inválido para o Face Swap.");
                 }
                 const result = response as Record<string, unknown>;
-                if (result.success === false || (result.status !== undefined && result.status !== "SUCCEEDED")) {
+                // Reject a contradictory failure marker from a mixed-version response.
+                if (result.status !== "SUCCEEDED" || result.success === false) {
                     throw new FaceSwapFlowError("O serviço retornou um estado de resultado inválido para o Face Swap.");
                 }
-                if (result.task_id !== undefined && requireSwapId(result.task_id) !== taskId) {
+                if (requireSwapId(result.taskId) !== taskId) {
                     throw new FaceSwapFlowError("O serviço retornou um resultado de outra tarefa Face Swap.");
                 }
-                requireResultUrl(result.file_url);
-                return result;
+                if (!result.media || typeof result.media !== "object" || Array.isArray(result.media)) {
+                    throw new FaceSwapFlowError("O serviço retornou uma mídia inválida para o Face Swap.");
+                }
+                const media = result.media as Record<string, unknown>;
+                const url = requireResultUrl(media.url);
+                const kind = media.kind;
+                if (kind !== "image" && kind !== "video" && kind !== "unknown") {
+                    throw new FaceSwapFlowError("O serviço retornou um tipo de mídia inválido para o Face Swap.");
+                }
+                return { taskId, status: "SUCCEEDED", media: { url, kind } };
             }
             throw unavailable();
         };

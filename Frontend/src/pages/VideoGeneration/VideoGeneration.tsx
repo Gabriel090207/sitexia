@@ -24,7 +24,7 @@ import {
 import db from "../../firebase/firestore";
 
 import "./VideoGeneration.css";
-import { getGenerationErrorMessage } from "../../utils/generationErrors";
+import { getGenerationErrorMessage, getVideoCreationErrorMessage, getVideoTaskFailureMessage, getVideoTaskQueryErrorMessage } from "../../utils/generationErrors";
 
 import {
     ImagePlus,
@@ -310,12 +310,7 @@ async function handleImageChange(
 
       
 
-    } catch (error) {
-
-        console.error(
-            "Erro ao enviar imagem:",
-            error
-        );
+    } catch {
 
         setError(
             "Não foi possível enviar a imagem. Tente novamente."
@@ -379,10 +374,10 @@ async function waitForVideoTask(
         ) {
 
 
-            throw new Error(
-                task.errorMsg ||
-                "A geração do vídeo falhou."
-            );
+            throw new Error(getVideoTaskFailureMessage(
+                task.error?.code,
+                task.error ? undefined : task.errorMsg,
+            ));
 
         }
 
@@ -515,6 +510,7 @@ async function handleGenerateVideo() {
     if (auth.currentUser !== user) return;
     generationInFlight.current = true;
     let savedResult: SavedVideo | null = null;
+    let creatingTask = true;
     try {
 
         setError("");
@@ -562,6 +558,7 @@ async function handleGenerateVideo() {
             "Preparando geração..."
         );
 
+        creatingTask = false;
         const result =
             await waitForVideoTask(
                 task.taskId
@@ -606,7 +603,10 @@ async function handleGenerateVideo() {
             setGenerationStatus("");
             setError(savedResult
                 ? "O vídeo foi concluído e salvo, mas não foi possível confirmar o registro na biblioteca. A referência foi preservada; tente confirmar o registro sem gerar novamente."
-                : getGenerationErrorMessage(error, "Não foi possível gerar o vídeo. Tente novamente."));
+                : creatingTask
+                    ? getVideoCreationErrorMessage(error)
+                    : getVideoTaskQueryErrorMessage(error)
+                        ?? getGenerationErrorMessage(error, "Não foi possível gerar o vídeo. Tente novamente."));
         }
     } finally {
         generationInFlight.current = false;

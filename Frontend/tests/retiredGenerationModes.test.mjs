@@ -35,3 +35,38 @@ test('image handler always sends Realista even with obsolete Anime state',async(
     assert.equal(uploads.length,1);
     assert.deepEqual(registrations,[['alice','private-reference','image-generation']]);
 });
+
+for (const quantity of [1, 4, 9]) test(`normalized ${quantity}-image task saves in order and hides only the montage`, async () => {
+    const user = {uid:'alice'}, uploads = [], registrations = [], submitted = [];
+    const urls = quantity === 1
+        ? ['https://media.invalid/only']
+        : ['https://media.invalid/montage', ...Array(quantity).fill('https://media.invalid/repeated')];
+    const processor = {exports:{}};
+    vm.runInNewContext(compile(read('pages/ImageGeneration/processImageResults.ts')), {
+        module:processor,exports:processor.exports,URL,
+    });
+    let saved = [];
+    const scope = {
+        user,prompt:'prompt',quantity,generationInFlight:{current:false},pageMounted:{current:true},
+        auth:{currentUser:user},crypto:{randomUUID:()=> 'batch'},
+        setIsGenerating(){},setError(value){assert.equal(value,'');},
+        setGeneratedImages(value){saved = typeof value === 'function' ? value(saved) : value;},
+        createTextToImage:async(...args)=>{submitted.push(args);return {taskId:'987654321012345678'};},
+        waitForImageTask:async taskId=>{
+            assert.equal(taskId,'987654321012345678');
+            return {taskId,taskStatus:'SUCCEEDED',imageUrls:urls};
+        },
+        processImageResults:processor.exports.processImageResults,
+        uploadImageFromUrl:async(url,folder)=>{uploads.push({url,folder});return folder;},
+        createLibraryImage:async(...args)=>registrations.push(args),
+    };
+    vm.runInNewContext(compile(handler+'\nglobalThis.run=handleGenerateImage;'),scope);
+    await scope.run();
+    assert.deepEqual(submitted,[['prompt','realistic',quantity]]);
+    assert.deepEqual(uploads.map(item=>item.url),urls);
+    assert.deepEqual(uploads.map(item=>item.folder),urls.map((_,index)=>`users/alice/images/batch/${index}`));
+    assert.equal(registrations.length,urls.length);
+    assert.deepEqual(Array.from(saved.filter(item=>item.groupedPreview),item=>item.url),
+        quantity === 1 ? [] : ['users/alice/images/batch/0']);
+    assert.equal(scope.generationInFlight.current,false);
+});

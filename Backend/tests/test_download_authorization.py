@@ -1,5 +1,7 @@
 """Offline download authorization contracts; no Firebase initialization or I/O."""
+import hashlib
 import importlib.util
+from io import BytesIO
 from pathlib import Path
 import sys
 import types
@@ -7,9 +9,10 @@ import unittest
 from urllib.parse import quote
 from unittest.mock import Mock, patch
 
-from google.api_core.exceptions import NotFound
+from google.api_core.exceptions import NotFound, PreconditionFailed
 from fastapi import FastAPI
 from fastapi.testclient import TestClient
+from PIL import Image
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 firebase = types.ModuleType('app.services.firebase')
@@ -22,6 +25,11 @@ with patch.dict(sys.modules, {'app.services.firebase': firebase}):
     spec.loader.exec_module(routes)
 
 
+def fixture(name):
+    from test_image_validation import fixture as image_fixture
+    return image_fixture(name)
+
+
 class DownloadAuthorizationTests(unittest.TestCase):
     def setUp(self):
         self.db = Mock()
@@ -32,7 +40,7 @@ class DownloadAuthorizationTests(unittest.TestCase):
         self.item = {'imageUrl': self.url('users/alice/swaps/result.png')}
         self.snapshot.to_dict.side_effect = lambda: self.item
         self.bucket.blob.return_value.content_type = 'image/png'
-        self.bucket.blob.return_value.download_as_bytes.return_value = b'result'
+        self.bucket.blob.return_value.download_as_bytes.return_value = fixture('png')
         for name, value in [('db', self.db), ('bucket', self.bucket), ('create_video_access', Mock(return_value={'url':'https://storage.googleapis.com/demo/v.mp4?X-Goog-Signature=fake','contentType':'video/mp4'}))]:
             p = patch.object(routes, name, value)
             p.start()
@@ -65,10 +73,93 @@ class DownloadAuthorizationTests(unittest.TestCase):
             if kind == 'video-generation':
                 self.assertEqual(response.json()['contentType'], mime)
                 continue
-            self.assertEqual(response.content, b'result')
+            self.assertEqual(response.content, fixture('png'))
             self.assertEqual(response.headers['content-type'], mime)
             self.assertEqual(response.headers['cache-control'], 'private, no-store')
             self.assertNotIn('token', str(response.headers))
+
+    def assert_image_response(self, raw, mime, extension):
+        response = self.get()
+        self.assertEqual(response.status_code, 200)
+        self.assertEqual(response.content, raw)
+        self.assertEqual(hashlib.sha256(response.content).digest(), hashlib.sha256(raw).digest())
+        self.assertEqual(response.headers['content-type'], mime)
+        self.assertEqual(response.headers['content-disposition'], f'attachment; filename="xia-face-swap-item.{extension}"')
+        self.assertEqual(response.headers['x-content-type-options'], 'nosniff')
+        self.assertEqual(response.headers['cache-control'], 'private, no-store')
+
+    def test_all_supported_formats_with_unreliable_legacy_metadata(self):
+        from test_image_validation import FORMATS
+
+        blob = self.bucket.blob.return_value
+        for name, (_, mime, extension) in FORMATS.items():
+            raw = fixture(name)
+            with self.subTest(name=name):
+                blob.content_type = {'jpeg': None, 'webp': 'application/octet-stream',
+                                     'gif': 'image/png', 'bmp': 'text/plain'}.get(name, mime)
+                blob.download_as_bytes.return_value = raw
+                self.assert_image_response(raw, mime, extension)
+        self.assertEqual(blob.download_as_bytes.call_count, len(FORMATS))
+        blob.download_as_bytes.assert_called_with(raw_download=True)
+
+    def test_keeps_animation_transparency_and_exif_bytes(self):
+        from test_image_validation import FORMATS, animated
+
+        blob = self.bucket.blob.return_value
+        for format_name in ('GIF', 'PNG', 'WEBP', 'AVIF'):
+            with self.subTest(format_name=format_name):
+                raw = animated(format_name)
+                with Image.open(BytesIO(raw)) as image:
+                    self.assertEqual(image.n_frames, 2)
+                blob.download_as_bytes.return_value = raw
+                self.assert_image_response(raw, *FORMATS[format_name.lower()][1:])
+
+        for format_name in ('PNG', 'JPEG'):
+            buffer = BytesIO()
+            mode = 'RGBA' if format_name == 'PNG' else 'RGB'
+            with Image.new(mode, (6, 8)) as image:
+                exif = image.getexif()
+                exif[274] = 6
+                image.save(buffer, format=format_name, exif=exif)
+            raw = buffer.getvalue()
+            blob.download_as_bytes.return_value = raw
+            self.assert_image_response(raw, *FORMATS[format_name.lower()][1:])
+
+    def test_unknown_or_truncated_bytes_do_not_inherit_png_metadata(self):
+        blob = self.bucket.blob.return_value
+        for raw in (b'<html>fixture</html>', fixture('png')[:-4], fixture('jpeg')[:-2], b''):
+            with self.subTest(size=len(raw)):
+                blob.download_as_bytes.return_value = raw
+                response = self.get()
+                self.assertEqual(response.status_code, 415)
+                self.assertNotIn('content-disposition', response.headers)
+
+    def test_filename_uses_safe_fallback_for_untrusted_metadata(self):
+        self.item['createdAt'] = '2026-01-01\r\nX-Fixture: injected'
+        self.assert_image_response(fixture('png'), 'image/png', 'png')
+        self.assertEqual(self.client.get('/download/alice/item%0D%0AX-Fixture').status_code, 400)
+
+    def test_managed_download_uses_verified_mime_without_probing_and_pins_generation(self):
+        from app.services.storage_results import ManagedLibraryObject
+
+        blob = self.bucket.blob.return_value
+        raw = fixture('jpeg')
+        blob.generation, blob.size, blob.content_type = 7, len(raw), 'image/jpeg'
+        blob.content_encoding = None
+        blob.download_as_bytes.return_value = raw
+        managed = ManagedLibraryObject(
+            'alice', 'a' * 64, 0, 'users/alice/swaps/result.png', '7',
+            hashlib.sha256(raw).hexdigest(), 'image/jpeg', len(raw), 'item',
+        )
+        with patch.object(routes, 'resolve_managed_library_object', return_value=managed), \
+             patch.object(routes, 'identify_download_image', side_effect=AssertionError('must not probe managed bytes')):
+            self.assert_image_response(raw, 'image/jpeg', 'jpg')
+            blob.download_as_bytes.assert_called_once_with(if_generation_match=7, raw_download=True)
+            blob.download_as_bytes.side_effect = PreconditionFailed('fixture')
+            self.assertEqual(self.get().status_code, 409)
+            blob.content_type = 'image/png'
+            self.assertEqual(self.get().status_code, 409)
+            self.assertEqual(blob.download_as_bytes.call_count, 2)
 
     def test_other_user_denied_before_admin_lookup(self):
         self.assertEqual(self.get('bob').status_code, 403)
